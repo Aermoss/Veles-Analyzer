@@ -1,0 +1,673 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::map::Map;
+use src::AST::*;
+use src::Source::SourceSpan;
+use src::Token::{Token, TokenType};
+
+pub enum DeclarationKind: u8 {
+    Module, Parameter, Port, Enumeration, Variant, Alias, Constant, Let, Wire, Register, Instance, Variable
+}
+
+pub enum PortDirection: u8 {
+    None, Input, Output, Both
+}
+
+pub class Declaration {
+    pub kind: DeclarationKind,
+    pub name: String,
+    pub span: SourceSpan,
+    pub extent: SourceSpan,
+    pub scope: u32,
+    pub owner: Option<u32>,
+    pub first: u32,
+    pub alternatives = Vector<u32>(),
+    pub branches = Vector<(u32, bool)>(),
+    pub module: Option<u32> = None,
+    pub children = Vector<u32>(),
+    pub direction = PortDirection::None,
+    pub external = false,
+    pub conditional = false,
+    pub repeated = false,
+    pub described = false,
+    pub type_text = String(),
+    pub width: u32 = 0,
+    pub count: usize = 0,
+    pub value: Option<i64> = None;
+
+    Declaration(&mut this, kind: DeclarationKind, name: &String, span: SourceSpan, extent: SourceSpan, scope: u32, owner: Option<u32>, first: u32) {
+        (this.kind, this.name, this.span) = (kind, name.Copy(), span);
+        (this.extent, this.scope) = (extent, scope);
+        (this.owner, this.first) = (owner, first);
+    }
+
+    pub fn IsQualified(&this) -> bool {
+        this.kind == DeclarationKind::Variant || this.kind == DeclarationKind::Parameter
+    }
+
+    pub fn Excludes(&this, other: &Declaration) -> bool {
+        if this.conditional && other.conditional { return true; }
+
+        this.branches.Iter().Any(|(id, taken)| {
+            let (id, taken) = (*id, *taken);
+            other.branches.Iter().Any(|(other_id, other_taken)| *other_id == id && *other_taken != taken)
+        })
+    }
+
+    pub fn IsSignal(&this) -> bool {
+        this.kind == DeclarationKind::Let || this.kind == DeclarationKind::Wire || this.kind == DeclarationKind::Register || this.kind == DeclarationKind::Instance
+    }
+
+    pub fn IsReadable(&this) -> bool {
+        this.direction == PortDirection::Output
+    }
+}
+
+pub struct Reference {
+    pub span: SourceSpan,
+    pub target: u32,
+    pub scope: u32,
+    pub declares: bool,
+    pub writes: bool,
+    pub qualified: bool,
+    pub shorthand: bool,
+    pub through: Option<u32>
+}
+
+pub class NameScope {
+    pub parent: Option<u32>,
+    pub owner: Option<u32>,
+    pub extent: SourceSpan,
+    pub repeated: bool,
+    pub names = Map<String, u32>();
+
+    NameScope(&mut this, parent: Option<u32>, owner: Option<u32>, extent: SourceSpan, repeated: bool) {
+        (this.parent, this.owner, this.extent, this.repeated) = (parent, owner, extent, repeated);
+    }
+}
+
+pub fn Holds(outer: SourceSpan, file: u32, offset: u32) -> bool {
+    outer.file == file && outer.start <= offset && offset <= outer.end
+}
+
+pub fn IsSameSpan(a: SourceSpan, b: SourceSpan) -> bool {
+    a.file == b.file && a.start == b.start && a.end == b.end
+}
+
+pub class Index {
+    pub declarations = Vector<Unique<Declaration>>(),
+    pub references = Vector<Reference>(),
+    pub scopes = Vector<Unique<NameScope>>(),
+    places = Map<(u32, u32), Vector<u32>>();
+
+    Index(&mut this) {
+        this.scopes.PushBack(Unique<NameScope>(Option<u32>::None, Option<u32>::None, SourceSpan { file: 0, start: 0, end: 0 }, false));
+    }
+
+    pub fn Declared(&this, target: u32) -> &mut Declaration {
+        &mut *this.declarations[target as usize]
+    }
+
+    pub fn FirstOf(&this, target: u32) -> u32 {
+        this.declarations[target as usize].first
+    }
+
+    pub fn Group(&this, target: u32) -> Vector<u32> {
+        let first = this.FirstOf(target);
+        let mut result = Vector<u32>();
+        result.PushBack(first);
+        for other in this.declarations[first as usize].alternatives { result.PushBack(*other); }
+        result
+    }
+
+    pub fn Seal(&mut this) {
+        for i in 0..this.references.Length() {
+            let span = this.references[i].span;
+            this.places.GetOrInsert((span.file, span.start), Vector<u32>()).PushBack(i as u32);
+        }
+    }
+
+    pub fn TargetsAt(&this, span: SourceSpan, qualified: bool) -> Vector<u32> {
+        let mut result = Vector<u32>();
+        let Some(places) = this.places.Get(&(span.file, span.start)) else { return result; };
+        for place in places { if this.references[*place as usize].qualified == qualified { result.PushBack(this.references[*place as usize].target); } }
+        result
+    }
+
+    pub fn LookupLocal(&this, scope: u32, name: &String) -> Option<u32> {
+        this.scopes[scope as usize].names.Lookup(name)
+    }
+
+    pub fn Lookup(&this, scope: u32, name: &String) -> Option<u32> {
+        let mut current = Some(scope);
+
+        while let Some(index) = current {
+            if let Some(found) = this.LookupLocal(index, name) { return Some(found); }
+            current = this.scopes[index as usize].parent;
+        }
+
+        None
+    }
+
+    pub fn ScopeAt(&this, file: u32, offset: u32) -> u32 {
+        let mut result: u32 = 0;
+
+        for i in 1..this.scopes.Length() {
+            if Holds(this.scopes[i].extent, file, offset) { result = i as u32; }
+        }
+
+        result
+    }
+
+    pub fn Child(&this, owner: u32, name: &String) -> Option<u32> {
+        for member in this.Group(owner) {
+            for child in this.declarations[member as usize].children { if this.declarations[*child as usize].name == name { return Some(*child); } }
+        }
+
+        None
+    }
+
+    pub fn At(&this, file: u32, offset: u32) -> Vector<Reference> {
+        let mut result = Vector<Reference>();
+        let mut inactive = Vector<Reference>();
+
+        for reference in this.references {
+            if !Holds(reference.span, file, offset) { continue; }
+            if !result.Empty() && !IsSameSpan(result[0].span, reference.span) { continue; }
+
+            if let Some(instance) = reference.through {
+                if !this.Declared(instance).described {
+                    inactive.PushBack(*reference);
+                    continue;
+                }
+            }
+
+            if reference.qualified { result.PushBack(*reference); } else { result.Insert(0, *reference); }
+        }
+
+        if result.Empty() { inactive } else { result }
+    }
+}
+
+class PendingItem {
+    pub item: &mut ASTItem,
+    pub scope: u32,
+    pub tokens: &Vector<Token>;
+
+    PendingItem(&mut this, item: &mut ASTItem, scope: u32, tokens: &Vector<Token>) {
+        (this.item, this.scope, this.tokens) = (item, scope, tokens);
+    }
+}
+
+pub class Resolver {
+    index: &mut Index,
+    tokens: &Vector<Token>,
+    module: Option<u32> = None,
+    branches = Vector<(u32, bool)>(),
+    conditions: u32 = 0,
+    conditional = false,
+    pending = Vector<PendingItem>();
+
+    Resolver(&mut this, index: &mut Index, tokens: &Vector<Token>) {
+        (this.index, this.tokens) = (index, tokens);
+    }
+
+    pub fn Visit(&mut this, tokens: &Vector<Token>) {
+        this.tokens = tokens;
+    }
+
+    fn Find(&this, offset: u32) -> usize {
+        let (mut low, mut high) = (0usize, this.tokens.Length());
+
+        while low < high {
+            let middle = (low + high) / 2;
+            if this.tokens[middle].span.start < offset { low = middle + 1; } else { high = middle; }
+        }
+
+        low
+    }
+
+    fn NameAt(&this, offset: u32, skipped: usize) -> SourceSpan {
+        let index = this.Find(offset) + skipped;
+        this.tokens[if index < this.tokens.Length() { index } else { this.tokens.Length() - 1 }].span
+    }
+
+    fn LastName(&this, span: SourceSpan) -> SourceSpan {
+        let index = this.Find(span.end);
+        this.tokens[if index > 0 { index - 1 } else { 0 }].span
+    }
+
+    fn Refer(&mut this, span: SourceSpan, target: u32, scope: u32, writes: bool, qualified: bool, shorthand: bool, through: Option<u32>) {
+        this.index.references.PushBack(Reference { span: span, target: target, scope: scope, declares: false, writes: writes, qualified: qualified, shorthand: shorthand, through: through });
+    }
+
+    fn Join(&mut this, declaration: &mut Declaration, existing: u32) {
+        for member in this.index.Group(existing) { if !declaration.Excludes(this.index.Declared(member)) { return; } }
+        declaration.first = this.index.FirstOf(existing);
+    }
+
+    fn Declare(&mut this, kind: DeclarationKind, name: &String, span: SourceSpan, extent: SourceSpan, scope: u32, owner: Option<u32>) -> u32 {
+        let id = this.index.declarations.Length() as u32;
+        let qualified = kind == DeclarationKind::Variant || kind == DeclarationKind::Parameter;
+        let declaration = Unique<Declaration>(kind, name, span, extent, scope, owner, id);
+        declaration.branches = this.branches.Copy();
+        declaration.conditional = this.conditional;
+        let mut known = false;
+
+        if !qualified {
+            if let Some(existing) = this.index.LookupLocal(scope, name) {
+                this.Join(&mut *declaration, existing);
+                known = true;
+            } else {
+                this.index.scopes[scope as usize].names.Insert(name.Copy(), id);
+            }
+        } else if let Some(owner) = owner {
+            if this.index.FirstOf(owner) != owner { if let Some(existing) = this.index.Child(owner, name) { declaration.first = this.index.FirstOf(existing); } }
+        }
+
+        if declaration.IsSignal() && this.index.scopes[scope as usize].repeated {
+            declaration.repeated = true;
+            if !known { if let Some(existing) = this.Expose(name, id, scope) { this.Join(&mut *declaration, existing); } }
+        }
+
+        let first = declaration.first;
+
+        this.index.declarations.PushBack(declaration);
+        if first != id { this.index.Declared(first).alternatives.PushBack(id); }
+        if let Some(owner) = owner { this.index.Declared(owner).children.PushBack(id); }
+        this.index.references.PushBack(Reference { span: span, target: id, scope: scope, declares: true, writes: true, qualified: qualified, shorthand: false, through: None });
+        id
+    }
+
+    fn Expose(&mut this, name: &String, id: u32, scope: u32) -> Option<u32> {
+        let mut current = scope;
+
+        while this.index.scopes[current as usize].repeated {
+            current = this.index.scopes[current as usize].parent.Unwrap();
+
+            if let Some(existing) = this.index.LookupLocal(current, name) {
+                return if this.index.Declared(existing).IsSignal() { Some(existing) } else { Option<u32>::None };
+            }
+
+            this.index.scopes[current as usize].names.Insert(name.Copy(), id);
+        }
+
+        None
+    }
+
+    fn OpenScope(&mut this, parent: u32, extent: SourceSpan, repeated: bool) -> u32 {
+        this.index.scopes.PushBack(Unique<NameScope>(Some(parent), this.module, extent, repeated));
+        (this.index.scopes.Length() - 1) as u32
+    }
+
+    pub fn DeclareGlobals(&mut this, file: &ASTFile) {
+        for item in file.items {
+            if item.kind != ASTItemKind::Module {
+                this.DeclareItem(item, 0);
+                continue;
+            }
+
+            let module = item as &mut ASTModuleItem;
+            let skipped: usize = if module.external { 2 } else { 1 };
+            let id = this.Declare(DeclarationKind::Module, &module.name, this.NameAt(item.span.start, skipped), item.span, 0, None);
+            this.index.Declared(id).external = module.external;
+            this.module = Some(id);
+            let scope = this.OpenScope(0, item.span, false);
+
+            for i in 0..module.parameters.Length() {
+                let span = this.NameAt(item.span.start, skipped + 2 + i * 2);
+                let parameter = this.Declare(DeclarationKind::Parameter, &module.parameters[i], span, span, scope, Some(id));
+                this.index.Declared(parameter).external = module.external;
+            }
+
+            for port in module.ports {
+                this.conditional = port.condition.IsSome();
+                let declared = this.Declare(DeclarationKind::Port, &port.name, this.NameAt(port.span.start, 0), port.span, scope, Some(id));
+                this.conditional = false;
+                let declaration = this.index.Declared(declared);
+                declaration.direction = if port.bidirectional { PortDirection::Both } else if port.input { PortDirection::Input } else { PortDirection::Output };
+                declaration.external = module.external;
+            }
+
+            this.module = None;
+        }
+    }
+
+    fn LoopExtent(&this, repetition: &ASTForItem) -> SourceSpan {
+        let mut extent = repetition.span;
+        let mut depth: usize = 0;
+
+        for i in this.Find(repetition.end.span.end)..this.tokens.Length() {
+            let token = &this.tokens[i];
+            extent.end = token.span.end;
+            if token._type == TokenType::LeftBrace { depth += 1; }
+            if token._type != TokenType::RightBrace { continue; }
+            if depth <= 1 { break; }
+            depth -= 1;
+        }
+
+        extent
+    }
+
+    fn DeclareItem(&mut this, item: &mut ASTItem, scope: u32) {
+        let span = this.NameAt(item.span.start, 1);
+        this.pending.PushBack(PendingItem(item, scope, this.tokens));
+
+        match item.kind {
+            ASTItemKind::Const => { this.Declare(DeclarationKind::Constant, &(item as &mut ASTConstItem).name, span, item.span, scope, this.module); },
+            ASTItemKind::Type => { this.Declare(DeclarationKind::Alias, &(item as &mut ASTTypeItem).name, span, item.span, scope, this.module); },
+            ASTItemKind::Enum => {
+                let enumeration = item as &mut ASTEnumItem;
+                let id = this.Declare(DeclarationKind::Enumeration, &enumeration.name, span, item.span, scope, this.module);
+
+                for variant in enumeration.variants {
+                    let mut extent = variant.span;
+                    if let Some(value) = variant.value { extent.end = value.span.end; }
+                    this.Declare(DeclarationKind::Variant, &variant.name, variant.span, extent, scope, Some(id));
+                }
+            },
+            ASTItemKind::Signal => {
+                let signal = item as &mut ASTSignalItem;
+
+                let kind = match signal.signal {
+                    ASTSignalKind::Wire => DeclarationKind::Wire,
+                    ASTSignalKind::Reg => DeclarationKind::Register,
+                    ASTSignalKind::Let => {
+                        let mut instance = false;
+                        if let Some(value) = signal.value { instance = value.kind == ASTExpressionKind::Instance; }
+                        if instance { DeclarationKind::Instance } else { DeclarationKind::Let }
+                    }
+                };
+
+                this.Declare(kind, &signal.name, span, item.span, scope, this.module);
+            },
+            ASTItemKind::For => {
+                let repetition = item as &mut ASTForItem;
+                let inner = this.OpenScope(scope, this.LoopExtent(repetition), true);
+                this.Declare(DeclarationKind::Variable, &repetition.variable, span, item.span, inner, None);
+                for child in repetition.items { this.DeclareItem(child, inner); }
+            },
+            ASTItemKind::If => {
+                let conditional = item as &mut ASTIfItem;
+                this.conditions += 1;
+                let id = this.conditions;
+                this.branches.PushBack((id, true));
+                for child in conditional.then { this.DeclareItem(child, scope); }
+                this.branches.PopBack();
+                this.branches.PushBack((id, false));
+                for child in conditional.otherwise { this.DeclareItem(child, scope); }
+                this.branches.PopBack();
+            },
+            _ => {}
+        }
+    }
+
+    pub fn ResolveModules(&mut this, file: &ASTFile) {
+        for item in file.items {
+            if item.kind != ASTItemKind::Module { continue; }
+            let module = item as &mut ASTModuleItem;
+            let span = this.NameAt(item.span.start, if module.external { 2 } else { 1 });
+            let Some(id) = this.Declaring(span) else { continue; };
+            let Some(scope) = this.ScopeOf(id) else { continue; };
+
+            for port in module.ports {
+                if let Some(condition) = port.condition { this.Resolve(condition, 0, false); }
+                this.ResolveType(port.declared, 0);
+                if let Some(init) = port.init { this.Resolve(init, scope, false); }
+            }
+
+            this.module = Some(id);
+            for child in module.items { this.DeclareItem(child, scope); }
+            this.ResolvePending();
+            this.module = None;
+        }
+    }
+
+    fn Declaring(&this, span: SourceSpan) -> Option<u32> {
+        for reference in this.index.references {
+            if reference.declares && IsSameSpan(reference.span, span) { return Some(reference.target); }
+        }
+
+        None
+    }
+
+    fn ScopeOf(&this, module: u32) -> Option<u32> {
+        for i in 1..this.index.scopes.Length() {
+            if this.index.scopes[i].owner == Some(module) { return Some(i as u32); }
+        }
+
+        None
+    }
+
+    pub fn ResolvePending(&mut this) {
+        for i in 0..this.pending.Length() {
+            this.tokens = this.pending[i].tokens;
+            this.LinkInstance(this.pending[i].item);
+        }
+
+        for i in 0..this.pending.Length() {
+            this.tokens = this.pending[i].tokens;
+            this.ResolveItem(this.pending[i].item, this.pending[i].scope);
+        }
+
+        this.pending.Clear();
+    }
+
+    fn LinkInstance(&mut this, item: &mut ASTItem) {
+        if item.kind != ASTItemKind::Signal { return; }
+        let Some(value) = (item as &mut ASTSignalItem).value else { return; };
+        if value.kind != ASTExpressionKind::Instance { return; }
+        let Some(module) = this.index.LookupLocal(0, &(value as &mut ASTInstanceExpression).module) else { return; };
+        if this.index.Declared(module).kind != DeclarationKind::Module { return; }
+        let name = this.NameAt(item.span.start, 1);
+
+        for i in 0..this.index.declarations.Length() {
+            let declaration = this.index.Declared(i as u32);
+            if IsSameSpan(declaration.span, name) { declaration.module = Some(module); }
+        }
+    }
+
+    fn ResolveItem(&mut this, item: &mut ASTItem, scope: u32) {
+        match item.kind {
+            ASTItemKind::Const => {
+                let constant = item as &mut ASTConstItem;
+                if let Some(declared) = constant.declared { this.ResolveType(declared, scope); }
+                this.Resolve(constant.value, scope, false);
+            },
+            ASTItemKind::Type => this.ResolveType((item as &mut ASTTypeItem).aliased, scope),
+            ASTItemKind::Enum => {
+                let enumeration = item as &mut ASTEnumItem;
+                if let Some(base) = enumeration.base { this.ResolveType(base, scope); }
+
+                for variant in enumeration.variants {
+                    if let Some(value) = variant.value { this.Resolve(value, scope, false); }
+                }
+            },
+            ASTItemKind::Signal => {
+                let signal = item as &mut ASTSignalItem;
+                if let Some(declared) = signal.declared { this.ResolveType(declared, scope); }
+                if let Some(value) = signal.value { this.Resolve(value, scope, false); }
+            },
+            ASTItemKind::Assign => {
+                let assign = item as &mut ASTAssignItem;
+                this.Resolve(assign.target, scope, true);
+                this.Resolve(assign.value, scope, false);
+            },
+            ASTItemKind::Comb => this.ResolveStatement((item as &mut ASTCombItem).body, scope),
+            ASTItemKind::Seq => {
+                let block = item as &mut ASTSeqItem;
+                if let Some(clock) = block.clock { this.Resolve(clock, scope, false); }
+                if let Some(reset) = block.reset { this.Resolve(reset, scope, false); }
+                this.ResolveStatement(block.body, scope);
+            },
+            ASTItemKind::For => {
+                let repetition = item as &mut ASTForItem;
+                this.Resolve(repetition.start, scope, false);
+                this.Resolve(repetition.end, scope, false);
+            },
+            ASTItemKind::If => this.Resolve((item as &mut ASTIfItem).condition, scope, false),
+            _ => {}
+        }
+    }
+
+    fn ResolveStatement(&mut this, statement: &mut ASTStatement, scope: u32) {
+        match statement.kind {
+            ASTStatementKind::Block => {
+                for child in (statement as &mut ASTBlockStatement).statements { this.ResolveStatement(child, scope); }
+            },
+            ASTStatementKind::Assign => {
+                let assign = statement as &mut ASTAssignStatement;
+                this.Resolve(assign.target, scope, true);
+                this.Resolve(assign.value, scope, false);
+            },
+            ASTStatementKind::If => {
+                let conditional = statement as &mut ASTIfStatement;
+                this.Resolve(conditional.condition, scope, false);
+                this.ResolveStatement(conditional.then, scope);
+                if let Some(otherwise) = conditional.otherwise { this.ResolveStatement(otherwise, scope); }
+            },
+            ASTStatementKind::Match => {
+                let selection = statement as &mut ASTMatchStatement;
+                this.Resolve(selection.scrutinee, scope, false);
+
+                for arm in selection.arms {
+                    for pattern in arm.patterns { this.Resolve(pattern, scope, false); }
+                    this.ResolveStatement(arm.body, scope);
+                }
+            },
+            ASTStatementKind::For => {
+                let repetition = statement as &mut ASTForStatement;
+                this.Resolve(repetition.start, scope, false);
+                this.Resolve(repetition.end, scope, false);
+                let inner = this.OpenScope(scope, statement.span, false);
+                this.Declare(DeclarationKind::Variable, &repetition.variable, this.NameAt(statement.span.start, 1), statement.span, inner, None);
+                this.ResolveStatement(repetition.body, inner);
+            }
+        }
+    }
+
+    fn ResolveType(&mut this, declared: &mut ASTType, scope: u32) {
+        match declared.kind {
+            ASTTypeKind::Named => {
+                if let Some(target) = this.index.Lookup(scope, &(declared as &mut ASTNamedType).name) { this.Refer(declared.span, target, scope, false, false, false, None); }
+            },
+            ASTTypeKind::Sized => this.Resolve((declared as &mut ASTSizedType).width, scope, false),
+            ASTTypeKind::Array => {
+                let array = declared as &mut ASTArrayType;
+                this.ResolveType(array.element, scope);
+                this.Resolve(array.length, scope, false);
+            }
+        }
+    }
+
+    fn Resolve(&mut this, expression: &mut ASTExpression, scope: u32, writes: bool) {
+        match expression.kind {
+            ASTExpressionKind::Path => this.ResolvePath(expression as &mut ASTPathExpression, scope, writes, false),
+            ASTExpressionKind::Unary => this.Resolve((expression as &mut ASTUnaryExpression).operand, scope, false),
+            ASTExpressionKind::Binary => {
+                let binary = expression as &mut ASTBinaryExpression;
+                this.Resolve(binary.left, scope, false);
+                this.Resolve(binary.right, scope, false);
+            },
+            ASTExpressionKind::Index => {
+                let index = expression as &mut ASTIndexExpression;
+                this.Resolve(index.base, scope, writes);
+                this.Resolve(index.index, scope, false);
+            },
+            ASTExpressionKind::Slice => {
+                let slice = expression as &mut ASTSliceExpression;
+                this.Resolve(slice.base, scope, writes);
+                this.Resolve(slice.high, scope, false);
+                this.Resolve(slice.low, scope, false);
+            },
+            ASTExpressionKind::Member => {
+                let member = expression as &mut ASTMemberExpression;
+                this.Resolve(member.base, scope, false);
+                let Some(instance) = this.InstanceOf(member.base, scope) else { return; };
+
+                for declared in this.index.Group(instance) {
+                    this.ReferChild(this.index.Declared(declared).module, &member.name, this.LastName(expression.span), scope, DeclarationKind::Port, false, Some(declared));
+                }
+            },
+            ASTExpressionKind::Call => {
+                for argument in (expression as &mut ASTCallExpression).arguments { this.Resolve(argument, scope, false); }
+            },
+            ASTExpressionKind::Cast => {
+                let cast = expression as &mut ASTCastExpression;
+                this.Resolve(cast.operand, scope, false);
+                this.ResolveType(cast.target, scope);
+            },
+            ASTExpressionKind::If => {
+                let conditional = expression as &mut ASTIfExpression;
+                this.Resolve(conditional.condition, scope, false);
+                this.Resolve(conditional.then, scope, false);
+                this.Resolve(conditional.otherwise, scope, false);
+            },
+            ASTExpressionKind::Instance => this.ResolveInstance(expression as &mut ASTInstanceExpression, scope),
+            _ => {}
+        }
+    }
+
+    fn ResolvePath(&mut this, path: &mut ASTPathExpression, scope: u32, writes: bool, shorthand: bool) {
+        let Some(target) = this.index.Lookup(scope, &path.segments[0]) else { return; };
+        this.Refer(this.NameAt(path.span.start, 0), target, scope, writes, false, shorthand, None);
+        if path.segments.Length() != 2 || this.index.Declared(target).kind != DeclarationKind::Enumeration { return; }
+        if let Some(variant) = this.index.Child(target, &path.segments[1]) { this.Refer(this.NameAt(path.span.start, 2), variant, scope, false, true, false, None); }
+    }
+
+    fn InstanceOf(&this, base: &mut ASTExpression, scope: u32) -> Option<u32> {
+        let mut current = base;
+        while current.kind == ASTExpressionKind::Index { current = (current as &mut ASTIndexExpression).base; }
+        if current.kind != ASTExpressionKind::Path { return None; }
+        this.index.Lookup(scope, &(current as &mut ASTPathExpression).segments[0])
+    }
+
+    fn ResolveInstance(&mut this, instance: &mut ASTInstanceExpression, scope: u32) {
+        let mut module = this.index.LookupLocal(0, &instance.module);
+        if module.IsSome() && this.index.Declared(module.Unwrap()).kind != DeclarationKind::Module { module = None; }
+        if let Some(module) = module { this.Refer(this.NameAt(instance.span.start, 0), module, scope, false, false, false, None); }
+
+        for parameter in instance.parameters {
+            this.ReferChild(module, &parameter.name, parameter.span, scope, DeclarationKind::Parameter, false, None);
+            this.Resolve(parameter.value, scope, false);
+        }
+
+        for connection in instance.connections {
+            let shorthand = IsSameSpan(connection.span, connection.value.span);
+            this.ReferChild(module, &connection.name, connection.span, scope, DeclarationKind::Port, shorthand, None);
+
+            if shorthand {
+                this.ResolvePath(connection.value as &mut ASTPathExpression, scope, false, true);
+            } else {
+                this.Resolve(connection.value, scope, false);
+            }
+        }
+    }
+
+    fn ReferChild(&mut this, module: Option<u32>, name: &String, span: SourceSpan, scope: u32, kind: DeclarationKind, shorthand: bool, through: Option<u32>) {
+        let Some(module) = module else { return; };
+
+        for child in this.index.Declared(module).children {
+            let declaration = this.index.Declared(*child);
+
+            if declaration.kind == kind && declaration.name == name {
+                this.Refer(span, *child, scope, false, true, shorthand, through);
+                return;
+            }
+        }
+    }
+}

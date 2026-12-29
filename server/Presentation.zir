@@ -1,0 +1,342 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use server::Index::{Declaration, DeclarationKind, Index, PortDirection};
+use server::Position::{LocationOf, RangeOf, TextOf};
+use server::Protocol::{Object, Put, Text};
+use server::Workspace::{View, Workspace};
+use src::Source::{SourceSpan, Sources};
+
+const MAX_LINES: usize = 40;
+const SYMBOL_LIMIT: usize = 500;
+const SYMBOL_MODULE: f64 = 2.0;
+const SYMBOL_FIELD: f64 = 8.0;
+const SYMBOL_ENUMERATION: f64 = 10.0;
+const SYMBOL_VARIABLE: f64 = 13.0;
+const SYMBOL_CONSTANT: f64 = 14.0;
+const SYMBOL_OBJECT: f64 = 19.0;
+const SYMBOL_VARIANT: f64 = 22.0;
+const SYMBOL_ALIAS: f64 = 26.0;
+
+pub fn Documentation(declaration: &Declaration) -> String {
+    let file = Sources().File(declaration.extent.file).Unwrap();
+    let mut line = file.Line(declaration.extent.start);
+    let mut result = String();
+    let mut start = declaration.extent.start as usize;
+    while start > 0 && file.text[start - 1] != b'\n' { start -= 1; }
+    let before = file.text.SubString(start, declaration.extent.start as usize - start).Strip();
+    if !before.Empty() && (!before.StartsWith("#[if") || !before.EndsWith("]")) { return result; }
+
+    while line > 0 {
+        line -= 1;
+        let text = file.LineText(line).Strip();
+        if result.Empty() && text.StartsWith("#[if") { continue; }
+        if !text.StartsWith("//") { break; }
+        let mut start: usize = 2;
+        while start < text.Length() && text[start] == b'/' { start += 1; }
+        result = text.SubString(start).Strip() + (if result.Empty() { "" } else { "\n" }) + result;
+    }
+
+    result
+}
+
+fn Shortened(text: &String, indentation: usize) -> String {
+    let mut result = String();
+    let mut lines: usize = 0;
+
+    for line in text.Replace("\r\n", "\n").Split('\n') {
+        if lines == MAX_LINES { return result + "\n..."; }
+
+        if lines == 0 {
+            result += line;
+        } else {
+            let mut start: usize = 0;
+            while start < indentation && start < line.Length() && (line[start] == b' ' || line[start] == b'\t') { start += 1; }
+            result += "\n" + line.SubString(start);
+        }
+
+        lines += 1;
+    }
+
+    result
+}
+
+fn IndentationOf(span: SourceSpan) -> usize {
+    let file = Sources().File(span.file).Unwrap();
+    let text = file.LineText(file.Line(span.start));
+    let mut result: usize = 0;
+    while result < text.Length() && (text[result] == b' ' || text[result] == b'\t') { result += 1; }
+    result
+}
+
+fn CommentsIn(text: &String) -> Vector<bool> {
+    let mut result = Vector<bool>();
+    let mut line = false;
+    let mut block = false;
+
+    for i in 0..text.Length() {
+        let next = if i + 1 < text.Length() { text[i + 1] } else { 0 };
+        if line && text[i] == b'\n' { line = false; }
+
+        if !line && !block && text[i] == b'/' {
+            line = next == b'/';
+            block = next == b'*';
+        }
+
+        result.PushBack(line || block);
+        if block && i >= 3 && text[i] == b'/' && text[i - 1] == b'*' && result[i - 3] { block = false; }
+    }
+
+    result
+}
+
+fn HeaderOf(declaration: &Declaration) -> String {
+    let text = TextOf(declaration.extent);
+    if declaration.external { return text; }
+    let comments = CommentsIn(&text);
+    let mut depth = 0;
+
+    for i in 0..text.Length() {
+        if comments[i] { continue; }
+        if text[i] == b'(' { depth += 1; }
+        if text[i] != b')' { continue; }
+        depth -= 1;
+        if depth == 0 { return text.SubString(0, i + 1); }
+    }
+
+    text
+}
+
+fn InitialOf(declaration: &Declaration) -> String {
+    let text = TextOf(declaration.extent);
+    let comments = CommentsIn(&text);
+    let mut depth = 0;
+
+    for i in 0..text.Length() {
+        if comments[i] { continue; }
+        let byte = text[i];
+        if byte == b'(' || byte == b'[' || byte == b'{' { depth += 1; }
+        if byte == b')' || byte == b']' || byte == b'}' { depth -= 1; }
+        if depth == 0 && byte == b'=' && i + 1 < text.Length() && text[i + 1] != b'=' { return " " + text.SubString(i); }
+    }
+
+    String()
+}
+
+pub fn Signature(index: &Index, declaration: &Declaration) -> String {
+    let mut text = match declaration.kind {
+        DeclarationKind::Module => HeaderOf(declaration),
+        DeclarationKind::Variant => index.Declared(declaration.owner.Unwrap()).name + "::" + TextOf(declaration.extent),
+        DeclarationKind::Let if !declaration.type_text.Empty() => "let " + declaration.name + ": " + declaration.type_text + InitialOf(declaration),
+        DeclarationKind::Variable => {
+            let line = TextOf(declaration.extent);
+            let mut end: usize = 0;
+            while end < line.Length() && line[end] != b'{' { end += 1; }
+            line.SubString(0, end).Strip()
+        },
+        _ => TextOf(declaration.extent)
+    };
+
+    if text.EndsWith(";") { text = text.SubString(0, text.Length() - 1); }
+    Shortened(&text, IndentationOf(declaration.extent))
+}
+
+fn Bits(width: u32) -> String {
+    String::FromInteger(width as u64) + (if width == 1 { " bit" } else { " bits" })
+}
+
+fn HexadecimalOf(value: i64) -> String {
+    if value < 10 { return String(); }
+    " (`0x" + String::FromInteger(value as u64, 16).ToUpper() + "`)"
+}
+
+pub fn TypeOf(declaration: &Declaration) -> String {
+    if declaration.kind != DeclarationKind::Port || declaration.count == 0 || declaration.type_text.Empty() { return declaration.type_text.Copy(); }
+    "[" + declaration.type_text + "; " + String::FromInteger(declaration.count as u64) + "]"
+}
+
+pub fn Summary(index: &Index, declaration: &Declaration) -> String {
+    let owner = if let Some(owner) = declaration.owner { index.Declared(owner).name.Copy() } else { String() };
+
+    let mut text = match declaration.kind {
+        DeclarationKind::Module => if declaration.external { "External module".ToString() } else { String() },
+        DeclarationKind::Parameter => "Parameter of `" + owner + "`",
+        DeclarationKind::Port => (match declaration.direction {
+            PortDirection::Input => "Input",
+            PortDirection::Output => "Output",
+            _ => "Bidirectional port"
+        }) + " of `" + owner + "`",
+        DeclarationKind::Enumeration => "Enum".ToString(),
+        DeclarationKind::Variant => "Variant of `" + owner + "`",
+        DeclarationKind::Alias => "Type alias".ToString(),
+        DeclarationKind::Constant => "Constant".ToString(),
+        DeclarationKind::Let => "Signal".ToString(),
+        DeclarationKind::Wire => "Wire".ToString(),
+        DeclarationKind::Register => "Register".ToString(),
+        DeclarationKind::Instance => "Instance".ToString(),
+        DeclarationKind::Variable => "Loop variable".ToString()
+    };
+
+    if let Some(module) = declaration.module { text += " of `" + index.Declared(module).name + "`"; }
+
+    let described = TypeOf(declaration);
+
+    if declaration.kind != DeclarationKind::Variant && declaration.kind != DeclarationKind::Enumeration && !described.Empty() && described != "integer" {
+        text += ", `" + described + "`";
+    }
+
+    if declaration.width != 0 { text += ", " + Bits(declaration.width) + (if described.StartsWith("[") { " per element" } else { "" }); }
+
+    if declaration.count != 0 && declaration.kind != DeclarationKind::Port {
+        text += ", repeated " + String::FromInteger(declaration.count as u64) + (if declaration.count == 1 { " time" } else { " times" });
+    }
+
+    if let Some(value) = declaration.value { text += " = `" + String::FromInteger(value) + "`" + HexadecimalOf(value); }
+
+    if declaration.conditional && !declaration.described { text += ", switched off by its `#[if]`"; }
+    text
+}
+
+pub fn Describe(index: &Index, declaration: &Declaration) -> String {
+    let mut result = "```veles\n" + Signature(index, declaration) + "\n```";
+    let summary = Summary(index, declaration);
+    if !summary.Empty() { result += "\n" + summary; }
+    let documentation = Documentation(declaration);
+    if !documentation.Empty() { result += "\n\n" + documentation; }
+    result
+}
+
+pub fn Described(index: &Index, target: u32) -> &Declaration {
+    let declaration = index.Declared(target);
+    if declaration.described { return declaration; }
+
+    for other in index.declarations {
+        if other.first == declaration.first && other.described { return &**other; }
+    }
+
+    declaration
+}
+
+pub fn Markdown(text: String) -> Json {
+    let mut result = Object("kind", Text("markdown"));
+    Put(&mut result, "value", Text(&text));
+    result
+}
+
+pub fn Hover(view: &View, parameters: &Json) -> Json {
+    let Some(position) = parameters.Get("position") else { return Json::Null; };
+    let references = view.At(position);
+    if references.Empty() { return Json::Null; }
+    let mut text = String();
+
+    for reference in references {
+        if !text.Empty() { text += "\n\n---\n\n"; }
+        text += Describe(view.index, Described(view.index, reference.target));
+    }
+
+    let mut result = Object("contents", Markdown(text));
+    Put(&mut result, "range", RangeOf(references[0].span));
+    result
+}
+
+fn SymbolKindOf(kind: DeclarationKind) -> f64 {
+    match kind {
+        DeclarationKind::Module => SYMBOL_MODULE,
+        DeclarationKind::Port => SYMBOL_FIELD,
+        DeclarationKind::Enumeration => SYMBOL_ENUMERATION,
+        DeclarationKind::Variant => SYMBOL_VARIANT,
+        DeclarationKind::Alias | DeclarationKind::Parameter => SYMBOL_ALIAS,
+        DeclarationKind::Constant => SYMBOL_CONSTANT,
+        DeclarationKind::Instance => SYMBOL_OBJECT,
+        _ => SYMBOL_VARIABLE
+    }
+}
+
+fn DetailOf(index: &Index, declaration: &Declaration) -> String {
+    if let Some(module) = declaration.module { return index.Declared(module).name.Copy(); }
+
+    let kind = match declaration.kind {
+        DeclarationKind::Module => if declaration.external { "extern module" } else { "module" },
+        DeclarationKind::Enumeration => "enum",
+        DeclarationKind::Alias => "type",
+        DeclarationKind::Constant => "const",
+        DeclarationKind::Let => "let",
+        DeclarationKind::Wire => "wire",
+        DeclarationKind::Register => "reg",
+        DeclarationKind::Port => match declaration.direction { PortDirection::Input => "in", PortDirection::Output => "out", _ => "inout" },
+        _ => ""
+    };
+
+    let described = TypeOf(declaration);
+    if described.Empty() || described == "integer" { return kind.ToString(); }
+    kind + " " + described
+}
+
+fn SymbolOf(index: &Index, declaration: &Declaration) -> Json {
+    let mut result = Object("name", Text(&declaration.name));
+    Put(&mut result, "detail", Text(DetailOf(index, declaration)));
+    Put(&mut result, "kind", Json::Number(SymbolKindOf(declaration.kind)));
+    Put(&mut result, "range", RangeOf(declaration.extent));
+    Put(&mut result, "selectionRange", RangeOf(declaration.span));
+    let mut children = Vector<Json>();
+    for child in declaration.children { children.PushBack(SymbolOf(index, index.Declared(*child))); }
+    Put(&mut result, "children", Json::Array(children));
+    result
+}
+
+pub fn DocumentSymbols(view: &View) -> Json {
+    let mut symbols = Vector<Json>();
+
+    for declaration in view.index.declarations {
+        if declaration.owner.IsSome() || declaration.kind == DeclarationKind::Variable || declaration.span.file != view.entry.id { continue; }
+        symbols.PushBack(SymbolOf(view.index, &**declaration));
+    }
+
+    Json::Array(symbols)
+}
+
+fn Matches(name: &String, query: &String) -> bool {
+    let mut position: usize = 0;
+    let lower = name.ToLower();
+    for i in 0..lower.Length() { if position < query.Length() && lower[i] == query[position] { position += 1; } }
+    position == query.Length()
+}
+
+pub fn WorkspaceSymbols(workspace: &mut Workspace, query: &String) -> Json {
+    let wanted = query.ToLower();
+    let mut symbols = Vector<Json>();
+    let mut seen = Vector<SourceSpan>();
+
+    for root in workspace.AllRoots() {
+        let index = &workspace.UnitOf(*root).index;
+
+        for declaration in index.declarations {
+            if symbols.Length() == SYMBOL_LIMIT { return Json::Array(symbols); }
+            if declaration.kind == DeclarationKind::Variable || !Matches(&declaration.name, &wanted) { continue; }
+            let span = declaration.span;
+            if seen.Iter().Any(|other| other.file == span.file && other.start == span.start) { continue; }
+            seen.PushBack(span);
+            let mut item = Object("name", Text(&declaration.name));
+            Put(&mut item, "kind", Json::Number(SymbolKindOf(declaration.kind)));
+            Put(&mut item, "location", LocationOf(span));
+            if let Some(owner) = declaration.owner { Put(&mut item, "containerName", Text(&index.Declared(owner).name)); }
+            symbols.PushBack(item);
+        }
+    }
+
+    Json::Array(symbols)
+}

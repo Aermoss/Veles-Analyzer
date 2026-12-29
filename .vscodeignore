@@ -2,6 +2,13 @@
 .vscode/**
 .vscode-test/**
 extension.ts
+server.ts
+features.ts
+server/**
+scripts/**
+test/**
+bin/*.pdb
+bin/.gitkeep
 tsconfig.json
 **/*.map
 !out/**

@@ -1,0 +1,26 @@
+const LANES = 2;
+
+enum Phase {
+    Idle,
+    Run = 4
+}
+
+// Counts up to a limit.
+module Counter(
+    clk: in clock,
+    rst: in reset,
+    enable: in bool,
+    limit: in u<4 * LANES>,
+    #[if LANES > 2]
+    lane: in u8,
+    value: out reg u8 = 0,
+    done: out bool
+) {
+    done = value == limit;
+
+    seq {
+        if enable && !done {
+            value <- value + 1;
+        }
+    }
+}

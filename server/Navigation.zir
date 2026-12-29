@@ -1,0 +1,319 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::map::Map;
+use std::set::Set;
+use server::Index::{Declaration, DeclarationKind, Index, Reference};
+use server::Position::{LocationOf, RangeOf};
+use server::Protocol::{Field, Object, Put, Text, TextField, UriOf};
+use server::Workspace::View;
+use src::Source::{SourceSpan, Sources};
+use src::Token::{StringToKeyword, TokenType};
+
+const NOT_RENAMABLE: &str = "This element cannot be renamed.";
+const HIGHLIGHT_TEXT: f64 = 1.0;
+const HIGHLIGHT_READ: f64 = 2.0;
+const HIGHLIGHT_WRITE: f64 = 3.0;
+
+class Occurrence {
+    pub span: SourceSpan,
+    pub declares: bool,
+    pub writes: bool,
+    pub shorthand: bool,
+    pub qualified: bool;
+
+    Occurrence(&mut this, reference: &Reference) {
+        (this.span, this.declares, this.writes) = (reference.span, reference.declares, reference.writes);
+        (this.shorthand, this.qualified) = (reference.shorthand, reference.qualified);
+    }
+}
+
+fn Targets(view: &View, parameters: &Json) -> Vector<Reference> {
+    let Some(position) = parameters.Get("position") else { return Vector<Reference>(); };
+    view.At(position)
+}
+
+pub fn Definition(view: &View, parameters: &Json) -> Json {
+    let mut locations = Vector<Json>();
+
+    for reference in Targets(view, parameters) {
+        for target in view.index.Group(reference.target) { locations.PushBack(LocationOf(view.index.Declared(target).span)); }
+    }
+
+    Json::Array(locations)
+}
+
+class Connection {
+    view: &View,
+    local: bool,
+    roots = Map<u32, Vector<u32>>(),
+    seen = Set<(u32, u32)>(),
+    spans = Set<(u32, u32)>(),
+    pub groups = Vector<(u32, u32)>(),
+    pub occurrences = Vector<Occurrence>();
+
+    Connection(&mut this, view: &View, local: bool) {
+        (this.view, this.local) = (view, local);
+    }
+
+    fn RootsOf(&mut this, file: u32) -> Vector<u32> {
+        let mut result = Vector<u32>();
+
+        if this.local {
+            result.PushBack(this.view.unit.root);
+            return result;
+        }
+
+        if let Some(roots) = this.roots.Get(&file) { return roots.Copy(); }
+        result = this.view.workspace.RootsOf(file);
+        this.roots[file] = result.Copy();
+        result
+    }
+
+    fn IndexOf(&this, root: u32) -> &Index {
+        &this.view.workspace.UnitOf(root).index
+    }
+
+    fn KeyOf(&this, span: SourceSpan, qualified: bool) -> (u32, u32) {
+        (span.file, span.start * 2 + (if qualified { 1 } else { 0 }))
+    }
+
+    fn Add(&mut this, root: u32, target: u32) {
+        let index = this.IndexOf(root);
+        let first = index.FirstOf(target);
+        if !this.seen.Insert((root, first)) { return; }
+        this.groups.PushBack((root, first));
+
+        for reference in index.references {
+            if index.FirstOf(reference.target) != first || !this.spans.Insert(this.KeyOf(reference.span, reference.qualified)) { continue; }
+            this.occurrences.PushBack(Occurrence(reference));
+        }
+    }
+
+    fn Visit(&mut this, span: SourceSpan, qualified: bool) {
+        for root in this.RootsOf(span.file) {
+            for target in this.IndexOf(root).TargetsAt(span, qualified) { this.Add(root, target); }
+        }
+    }
+
+    pub fn Gather(&mut this, reference: &Reference) {
+        this.Visit(reference.span, reference.qualified);
+        let mut i: usize = 0;
+
+        while i < this.occurrences.Length() {
+            this.Visit(this.occurrences[i].span, this.occurrences[i].qualified);
+            i += 1;
+        }
+    }
+
+    pub fn Repeats(&this, occurrence: &Occurrence) -> bool {
+        occurrence.shorthand && this.spans.Contains(&this.KeyOf(occurrence.span, !occurrence.qualified))
+    }
+
+    pub fn External(&this) -> Option<String> {
+        for (root, target) in this.groups {
+            let declaration = this.IndexOf(*root).Declared(*target);
+
+            if declaration.external {
+                return Some("'" + declaration.name + "' belongs to an external SystemVerilog module and has to keep its name.");
+            }
+        }
+
+        None
+    }
+
+    pub fn Hides(&this, name: &String) -> bool {
+        for (root, first) in this.groups {
+            let unit = this.view.workspace.UnitOf(*root);
+            if !unit.broken { continue; }
+            let declaration = unit.index.Declared(*first);
+            let mut extent: Option<SourceSpan> = None;
+            if declaration.IsSignal() || declaration.kind == DeclarationKind::Constant { if let Some(owner) = declaration.owner { extent = Some(unit.index.Declared(owner).extent); } }
+
+            for member in unit.members {
+                if let Some(extent) = extent { if extent.file != *member { continue; } }
+
+                for token in this.view.workspace.Entry(*member).tokens {
+                    if token._type != TokenType::Identifier || token.Text() != name { continue; }
+                    if let Some(extent) = extent { if token.span.start < extent.start || token.span.start >= extent.end { continue; } }
+                    if unit.index.TargetsAt(token.span, false).Empty() && unit.index.TargetsAt(token.span, true).Empty() { return true; }
+                }
+            }
+        }
+
+        false
+    }
+
+    pub fn IsTaken(&this, name: &String) -> bool {
+        for (root, first) in this.groups {
+            let index = this.IndexOf(*root);
+            for target in index.Group(*first) { if Conflicts(index, target, name) { return true; } }
+        }
+
+        false
+    }
+}
+
+pub fn Highlights(view: &View, parameters: &Json) -> Json {
+    let references = Targets(view, parameters);
+    let mut highlights = Vector<Json>();
+    if references.Empty() { return Json::Array(highlights); }
+    let kind = view.index.Declared(references[0].target).kind;
+    let value = kind != DeclarationKind::Module && kind != DeclarationKind::Enumeration && kind != DeclarationKind::Alias && kind != DeclarationKind::Variant;
+
+    let mut connection = Connection(view, true);
+    connection.Gather(&references[0]);
+
+    for occurrence in connection.occurrences {
+        if occurrence.span.file != view.entry.id { continue; }
+        let mut highlight = Object("range", RangeOf(occurrence.span));
+        Put(&mut highlight, "kind", Json::Number(if !value { HIGHLIGHT_TEXT } else if occurrence.writes { HIGHLIGHT_WRITE } else { HIGHLIGHT_READ }));
+        highlights.PushBack(highlight);
+    }
+
+    Json::Array(highlights)
+}
+
+pub fn References(view: &View, parameters: &Json) -> Json {
+    let references = Targets(view, parameters);
+    let mut locations = Vector<Json>();
+    if references.Empty() { return Json::Array(locations); }
+    let mut declared = true;
+    if let Some(value) = Field(parameters, "context.includeDeclaration") { declared = value.AsBool().UnwrapOr(true); }
+
+    let mut connection = Connection(view, false);
+    connection.Gather(&references[0]);
+
+    for occurrence in connection.occurrences {
+        if declared || !occurrence.declares { locations.PushBack(LocationOf(occurrence.span)); }
+    }
+
+    Json::Array(locations)
+}
+
+fn IsBuiltinType(name: &String) -> bool {
+    if name == "bool" || name == "clock" || name == "reset" { return true; }
+    if name.Length() < 2 || (name[0] != b'u' && name[0] != b'i') || name[1] == b'0' { return false; }
+    for i in 1..name.Length() { if !name[i].IsAsciiDigit() { return false; } }
+    true
+}
+
+fn IsName(name: &String) -> bool {
+    if name.Empty() || name == "_" || name[0].IsAsciiDigit() { return false; }
+    for byte in name.AsBytes() { if !byte.IsAsciiLetter() && !byte.IsAsciiDigit() && *byte != b'_' { return false; } }
+    true
+}
+
+pub fn PrepareRename(view: &View, parameters: &Json) -> Result<Json, String> {
+    let references = Targets(view, parameters);
+    if references.Empty() { return Err(NOT_RENAMABLE.ToString()); }
+    let mut connection = Connection(view, true);
+    connection.Gather(&references[0]);
+    if let Some(reason) = connection.External() { return Err(reason); }
+    let mut result = Object("range", RangeOf(references[0].span));
+    Put(&mut result, "placeholder", Text(&view.index.Declared(references[0].target).name));
+    Ok(result)
+}
+
+fn IsInside(index: &Index, inner: u32, outer: u32) -> bool {
+    let mut current = Some(inner);
+
+    while let Some(scope) = current {
+        if scope == outer { return true; }
+        current = index.scopes[scope as usize].parent;
+    }
+
+    false
+}
+
+fn IsElement(name: &String, stem: &String) -> bool {
+    if !name.StartsWith(stem) || name.Length() < stem.Length() + 2 { return false; }
+    let mut digits: usize = 0;
+
+    for i in stem.Length()..name.Length() {
+        if name[i].IsAsciiDigit() {
+            digits += 1;
+            continue;
+        }
+
+        if name[i] != b'_' || (i != stem.Length() && digits == 0) { return false; }
+        digits = 0;
+    }
+
+    digits != 0 && name[stem.Length()] == b'_'
+}
+
+fn ClashesWithElement(index: &Index, declaration: &Declaration, name: &String) -> bool {
+    let Some(module) = declaration.owner else { return false; };
+    if !declaration.IsSignal() && declaration.kind != DeclarationKind::Port { return false; }
+
+    index.Declared(module).children.Iter().Any(|child| {
+        let other = index.Declared(*child);
+        if other.first == declaration.first || (!other.IsSignal() && other.kind != DeclarationKind::Port) { return false; }
+        (other.repeated && IsElement(name, &other.name)) || (declaration.repeated && IsElement(&other.name, name))
+    })
+}
+
+fn Conflicts(index: &Index, target: u32, name: &String) -> bool {
+    let declaration = index.Declared(target);
+
+    if declaration.IsQualified() {
+        let Some(owner) = declaration.owner else { return false; };
+        return index.Declared(owner).children.Iter().Any(|child| index.Declared(*child).kind == declaration.kind && index.Declared(*child).name == name);
+    }
+
+    if index.Lookup(declaration.scope, name).IsSome() || ClashesWithElement(index, declaration, name) { return true; }
+
+    for reference in index.references {
+        if reference.qualified || index.FirstOf(reference.target) != declaration.first { continue; }
+        let Some(found) = index.Lookup(reference.scope, name) else { continue; };
+        if IsInside(index, index.Declared(found).scope, declaration.scope) { return true; }
+    }
+
+    false
+}
+
+pub fn Rename(view: &View, parameters: &Json) -> Result<Json, String> {
+    let references = Targets(view, parameters);
+    if references.Empty() { return Err(NOT_RENAMABLE.ToString()); }
+    let Some(name) = TextField(parameters, "newName") else { return Err("The new name is missing.".ToString()); };
+    if !IsName(name) || StringToKeyword(name) != TokenType::Identifier || IsBuiltinType(name) { return Err("'" + name + "' cannot be used as a name."); }
+    let target = references[0].target;
+    let previous = view.index.Declared(target).name.Copy();
+    let mut files = Map<String, Vector<Json>>();
+
+    if previous != name {
+        let mut connection = Connection(view, false);
+        connection.Gather(&references[0]);
+        if let Some(reason) = connection.External() { return Err(reason); }
+        if connection.IsTaken(name) { return Err("'" + name + "' is already used here."); }
+        if connection.Hides(&previous) { return Err("Some uses of '" + previous + "' cannot be read; fix the syntax errors first."); }
+
+        for occurrence in connection.occurrences {
+            let repeats = connection.Repeats(occurrence);
+            if repeats && occurrence.qualified { continue; }
+            let text = if !occurrence.shorthand || repeats { name.Copy() } else if occurrence.qualified { name + ": " + previous } else { previous + ": " + name };
+            let mut edit = Object("range", RangeOf(occurrence.span));
+            Put(&mut edit, "newText", Text(&text));
+            files.GetOrInsert(UriOf(&Sources().File(occurrence.span.file).Unwrap().path), Vector<Json>()).PushBack(edit);
+        }
+    }
+
+    let mut changes = Map<String, Json>();
+    for (uri, edits) in files { changes[uri.Copy()] = Json::Array(edits.Copy()); }
+    Ok(Object("changes", Json::Object(changes)))
+}

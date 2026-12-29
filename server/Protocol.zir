@@ -1,0 +1,292 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::atom::AtomicExchange32;
+use std::file::AbsolutePath;
+use std::io::{Read, Write};
+use std::json::Json;
+use std::map::Map;
+use std::math::Min;
+use std::path::Path;
+use std::sys::HostUnsigned;
+use std::thrd::{ConditionVariable, Mutex, ScopedLock};
+
+const INPUT_BUFFER_SIZE: usize = 65536;
+const MAX_MESSAGE_SIZE: usize = 1 << 30;
+
+pub fn PathKey(path: &str) -> String {
+    path.ToString() #[if WINDOWS || DARWIN] .ToLower() #[endif]
+}
+
+pub fn Object(name: &str, value: Json) -> Json {
+    let mut fields = Map<String, Json>();
+    fields[name.ToString()] = value;
+    Json::Object(fields)
+}
+
+pub fn Put(object: &mut Json, name: &str, value: Json) {
+    object.AsObject().Unwrap().Insert(name.ToString(), value);
+}
+
+pub fn Text(value: &str) -> Json {
+    Json::Text(value.ToString())
+}
+
+pub fn Field(message: &Json, path: &str) -> Option<&Json> {
+    let mut value = message;
+    for name in path.Split('.') { value = value.Get(name)?; }
+    Some(value)
+}
+
+pub fn TextField(message: &Json, path: &str) -> Option<&String> {
+    Field(message, path)?.AsText()
+}
+
+pub fn IntegerField(message: &Json, path: &str) -> Option<i64> {
+    Field(message, path)?.AsInteger()
+}
+
+pub fn Send(mut message: Json) {
+    Put(&mut message, "jsonrpc", Text("2.0"));
+    let text = message.ToString();
+    Write("Content-Length: " + text.Length().ToString() + "\r\n\r\n" + text);
+}
+
+pub fn Notify(method: &str, parameters: Json) {
+    let mut message = Object("method", Text(method));
+    Put(&mut message, "params", parameters);
+    Send(message);
+}
+
+pub fn Reply(id: &Json, result: Json) {
+    let mut message = Object("id", id.Copy());
+    Put(&mut message, "result", result);
+    Send(message);
+}
+
+pub fn Refuse(id: &Json, code: i32, reason: &str) {
+    let mut error = Object("code", Json::Number(code as f64));
+    Put(&mut error, "message", Text(reason));
+    let mut message = Object("id", id.Copy());
+    Put(&mut message, "error", error);
+    Send(message);
+}
+
+pub fn PathOf(uri: &String) -> Option<String> {
+    if !uri.StartsWith("file://") { return None; }
+    let mut bytes = Vector<u8>();
+    let mut i: usize = 7;
+
+    while i < uri.Length() {
+        if uri[i] == b'%' && i + 2 < uri.Length() {
+            if let (Some(high), Some(low)) = (uri[i + 1].ToDigit(16), uri[i + 2].ToDigit(16)) {
+                bytes.PushBack((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+
+        bytes.PushBack(uri[i]);
+        i += 1;
+    }
+
+    let mut path = String::FromBytes(bytes.AsSlice())?;
+
+#[if WINDOWS]
+    if !path.StartsWith("/") { path = "//" + path; }
+    if path.Length() > 2 && path[2] == b':' { path = path.SubString(1); }
+    path = path.Replace("/", "\\");
+#[endif]
+    if let Ok(full) = AbsolutePath(&path) { return Some(full.ToString()); }
+    let missing = Path(&path).Normalize();
+    let Ok(folder) = AbsolutePath(missing.Parent().Text()) else { return Some(missing.ToString()); };
+    Some(folder.Join(missing.FileName()).ToString())
+}
+
+class LinkedFolder {
+    pub key: String,
+    pub length: usize,
+    pub given: String;
+
+    LinkedFolder(&mut this, resolved: &String, given: &String) {
+        (this.key, this.length, this.given) = (PathKey(resolved), resolved.Length(), given.Copy());
+    }
+
+    pub fn Holds(&this, key: &String) -> bool {
+        key.StartsWith(&this.key) && (key.Length() == this.key.Length() || key[this.key.Length()] == b'/' || key[this.key.Length()] == b'\\')
+    }
+}
+
+pub class AddressBook {
+    folders = Vector<LinkedFolder>(),
+    documents = Map<String, String>();
+
+    pub fn SetFolders(&mut this, folders: &Vector<(String, String)>) {
+        this.folders.Clear();
+
+        for (resolved, given) in folders {
+            if PathKey(resolved) != PathKey(given) { this.folders.PushBack(LinkedFolder(resolved, given)); }
+        }
+    }
+
+    pub fn Open(&mut this, key: &String, uri: &String) {
+        this.documents[key.Copy()] = uri.Copy();
+    }
+
+    pub fn Close(&mut this, key: &String) {
+        this.documents.Remove(key);
+    }
+
+    pub fn Find(&this, path: &String) -> String {
+        let key = PathKey(path);
+        if let Some(uri) = this.documents.Get(&key) { return uri.Copy(); }
+        let mut nearest: Option<&LinkedFolder> = None;
+
+        for folder in this.folders {
+            if folder.Holds(&key) && (nearest.IsNone() || folder.key.Length() > nearest.Unwrap().key.Length()) { nearest = Some(folder); }
+        }
+
+        let Some(folder) = nearest else { return Encoded(path); };
+        Encoded(folder.given + path.SubString(path.FloorBoundary(folder.length)))
+    }
+}
+
+static mut address_book: Option<AddressBook> = None;
+
+pub fn Addresses() -> &mut AddressBook {
+    unsafe {
+        if address_book.IsNone() { address_book = Some(AddressBook()); }
+        address_book.AsRef().Unwrap()
+    }
+}
+
+pub fn UriOf(path: &String) -> String {
+    Addresses().Find(path)
+}
+
+fn Encoded(path: &String) -> String {
+    let mut uri = "file://".ToString();
+    let mut text = path.Copy();
+#[if WINDOWS]
+    text = text.Replace("\\", "/");
+    if text.StartsWith("//") { text = text.SubString(2); } else { text = "/" + text; }
+#[endif]
+
+    for byte in text.AsBytes() {
+        if byte.IsAsciiLetter() || byte.IsAsciiDigit() || *byte == b'/' || *byte == b'-' || *byte == b'_' || *byte == b'.' || *byte == b'~' {
+            uri += *byte as char;
+        } else {
+            let digits = String::FromInteger(*byte as usize as HostUnsigned, 16).ToUpper();
+            uri += if digits.Length() < 2 { "%0" } else { "%" };
+            uri += digits;
+        }
+    }
+
+    uri
+}
+
+pub class MessageReader {
+    buffer = Vector<u8>(),
+    position: usize = 0,
+    length: usize = 0;
+
+    MessageReader(&mut this) {
+        this.buffer.Resize(INPUT_BUFFER_SIZE);
+    }
+
+    fn Fill(&mut this) -> bool {
+        if this.position < this.length { return true; }
+        (this.position, this.length) = (0, Read(this.buffer.AsSlice()));
+        this.length != 0
+    }
+
+    fn Line(&mut this) -> Option<String> {
+        let mut line = Vector<u8>();
+
+        while this.Fill() {
+            let byte = this.buffer[this.position];
+            this.position += 1;
+            if byte == b'\n' { return Some(line.AsSlice().ToValidUtf8().Strip()); }
+            line.PushBack(byte);
+        }
+
+        None
+    }
+
+    fn Body(&mut this, length: usize) -> Option<String> {
+        let mut body = Vector<u8>();
+        body.Reserve(length);
+
+        while body.Length() < length {
+            if !this.Fill() { return None; }
+            let count = Min(this.length - this.position, length - body.Length());
+            for i in 0..count { body.PushBack(this.buffer[this.position + i]); }
+            this.position += count;
+        }
+
+        Some(body.AsSlice().ToValidUtf8())
+    }
+
+    pub fn Next(&mut this) -> Option<String> {
+        let mut length: usize = 0;
+
+        loop {
+            let line = this.Line()?;
+
+            if line.Empty() {
+                if length != 0 { return this.Body(length); }
+                continue;
+            }
+
+            let lower = line.ToLower();
+            if !lower.StartsWith("content-length:") { continue; }
+            let value = lower.SubString(15).Strip().ToUnsignedInteger()?;
+            if value as usize > MAX_MESSAGE_SIZE { return None; }
+            length = value as usize;
+        }
+    }
+}
+
+pub class MessageQueue {
+    mutex = Mutex(),
+    arrived = ConditionVariable(),
+    messages = Vector<Json>(),
+    pub interrupt: u32 = 0,
+    pub waiting: u32 = 0;
+
+    pub fn Push(&mut this, message: Json, urgent: bool) {
+        let _lock = ScopedLock(&mut this.mutex);
+        this.messages.PushBack(message);
+        AtomicExchange32(&mut this.waiting, 1);
+        if urgent { AtomicExchange32(&mut this.interrupt, 1); }
+        this.arrived.Signal();
+    }
+
+    pub fn Take(&mut this, timeout: Option<u32>) -> Vector<Json> {
+        let _lock = ScopedLock(&mut this.mutex);
+
+        match timeout {
+            None => { while this.messages.Empty() { this.arrived.Wait(&mut this.mutex); } },
+            Some(timeout) => { if this.messages.Empty() && timeout != 0 { this.arrived.Wait(&mut this.mutex, timeout); } }
+        }
+
+        let mut messages = Vector<Json>();
+        this.messages.Swap(&mut messages);
+        AtomicExchange32(&mut this.interrupt, 0);
+        AtomicExchange32(&mut this.waiting, 0);
+        messages
+    }
+}

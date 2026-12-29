@@ -1,0 +1,9 @@
+{
+    "name": "veles-analyzer-tests",
+    "publisher": "bithynia",
+    "version": "0.0.0",
+    "private": true,
+    "engines": {
+        "vscode": "^1.103.0"
+    }
+}

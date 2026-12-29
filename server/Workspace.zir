@@ -1,0 +1,670 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::arena::Arena;
+use std::file::{AbsolutePath, File, FileExists};
+use std::json::Json;
+use std::map::Map;
+use std::path::Path;
+use std::ptr::SameObject;
+use std::set::Set;
+use server::Index::{DeclarationKind, Index, IsSameSpan, Reference, Resolver};
+use server::Position::{LocationOf, OffsetOf, RangeOf};
+use server::Protocol::{Object, PathKey, Put, Text};
+use src::AST::*;
+use src::Checker::Checker;
+use src::Lexer::Lexer;
+use src::Logger::{LogSeverity, Logger};
+use src::Parser::Parser;
+use src::Semantic::{ModuleInfo, Scope, Symbol, SymbolKind};
+use src::Source::{SourceFile, SourceSpan, Sources};
+use src::Token::{Token, TokenType};
+
+const SEVERITY_ERROR: f64 = 1.0;
+const SEVERITY_WARNING: f64 = 2.0;
+
+pub class Inclusion {
+    pub name: String,
+    pub span: SourceSpan,
+    pub target: Option<u32> = None;
+
+    Inclusion(&mut this, name: String, span: SourceSpan) {
+        (this.name, this.span) = (name, span);
+    }
+}
+
+pub class SourceEntry {
+    pub id: u32,
+    pub key: String,
+    pub path: String,
+    pub version: Option<i64> = None,
+    pub loaded = false,
+    pub found = false,
+    pub listed = false,
+    pub live = false,
+    pub failure: Option<String> = None,
+    pub includers = Vector<u32>(),
+    pub tokens = Vector<Token>(),
+    pub includes = Vector<Inclusion>();
+
+    SourceEntry(&mut this, id: u32, key: &String, path: &String) {
+        (this.id, this.key, this.path) = (id, key.Copy(), path.Copy());
+    }
+
+    pub fn Source(&this) -> &SourceFile {
+        Sources().File(this.id).Unwrap()
+    }
+
+    pub fn SetText(&mut this, text: &String, logger: &mut Logger) {
+        Sources().Replace(this.id, &this.path, text);
+        (this.loaded, this.found, this.failure) = (true, true, None);
+        this.tokens.Clear();
+        this.includes.Clear();
+        let mut lexer = Lexer(this.id);
+
+        loop {
+            let token = lexer.Next();
+            if token._type == TokenType::EndOfFile { break; }
+            this.tokens.PushBack(token);
+        }
+
+        for i in 0..this.tokens.Length() {
+            if this.tokens[i]._type != TokenType::PreprocessorStart || i + 1 == this.tokens.Length() || this.tokens[i + 1].Text() != "include" { continue; }
+            let mut current = i + 2;
+
+            while current < this.tokens.Length() && this.tokens[current]._type == TokenType::String {
+                this.includes.PushBack(Inclusion(lexer.Unescape(this.tokens[current].span), this.tokens[current].span));
+                current += 1;
+                if current < this.tokens.Length() && this.tokens[current]._type == TokenType::Comma { current += 1; }
+            }
+        }
+
+        logger.logs.Clear();
+    }
+}
+
+fn IsBelow(key: &String, parent: &String) -> bool {
+    if parent.Empty() || !key.StartsWith(parent) || key.Length() == parent.Length() { return false; }
+    let (last, next) = (parent[parent.Length() - 1], key[parent.Length()]);
+    last == b'/' || last == b'\\' || next == b'/' || next == b'\\'
+}
+
+pub class Folder {
+    pub key: String,
+    pub path: String,
+    pub includes = Vector<String>();
+
+    Folder(&mut this, path: &String) {
+        (this.key, this.path) = (if path.Empty() { String() } else { PathKey(path) }, path.Copy());
+    }
+
+    pub fn Holds(&this, key: &String) -> bool {
+        IsBelow(key, &this.key)
+    }
+
+    pub fn Reaches(&this, key: &String) -> bool {
+        this.Holds(key) || this.includes.Iter().Any(|include| IsBelow(key, &PathKey(include)))
+    }
+}
+
+pub class Problem {
+    pub span: SourceSpan,
+    pub message: String,
+    pub severity: f64,
+    pub related = Vector<(SourceSpan, String)>();
+
+    Problem(&mut this, span: SourceSpan, message: String, severity: f64) {
+        (this.span, this.message, this.severity) = (span, message, severity);
+    }
+
+    pub fn ToJson(&this) -> Json {
+        let mut result = Object("range", RangeOf(this.span));
+        Put(&mut result, "severity", Json::Number(this.severity));
+        Put(&mut result, "source", Text("veles"));
+        Put(&mut result, "message", Text(&this.message));
+        if this.related.Empty() { return result; }
+        let mut items = Vector<Json>();
+
+        for (span, message) in this.related {
+            let mut item = Object("location", LocationOf(*span));
+            Put(&mut item, "message", Text(message));
+            items.PushBack(item);
+        }
+
+        Put(&mut result, "relatedInformation", Json::Array(items));
+        result
+    }
+}
+
+class Fact {
+    pub type_text = String(),
+    pub width: u32 = 0,
+    pub count: usize = 0,
+    pub value: Option<i64> = None,
+    pub known = false
+}
+
+pub class Unit {
+    pub root: u32,
+    pub members = Vector<u32>(),
+    pub index = Index(),
+    pub problems = Vector<Problem>(),
+    pub checked = false,
+    arena: Option<Unique<Arena>> = None,
+    files = Vector<&mut ASTFile>(),
+    pub broken = false,
+    facts = Map<(u32, u32), Fact>();
+
+    Unit(&mut this, root: u32) {
+        this.root = root;
+    }
+
+    fn Parse(&mut this, workspace: &mut Workspace) {
+        this.members.Clear();
+        this.files.Clear();
+        this.arena = Some(Unique<Arena>());
+        this.Load(this.root, workspace);
+    }
+
+    pub fn Release(&mut this) {
+        this.files.Clear();
+        this.arena = None;
+    }
+
+    fn Load(&mut this, id: u32, workspace: &mut Workspace) {
+        if this.members.Contains(&id) { return; }
+        this.members.PushBack(id);
+        let entry = workspace.Entry(id);
+        let mut lexer = Lexer(id);
+        let mut parser = Parser(&mut lexer, &mut **this.arena.AsRef().Unwrap());
+        this.files.PushBack(parser.Parse(&entry.path));
+
+        for i in 0..entry.includes.Length() {
+            match entry.includes[i].target {
+                Some(target) => {
+                    if let Some(failure) = workspace.Entry(target).failure.AsRef() { Logger::Log(failure.Copy(), entry.includes[i].span, LogSeverity::Error); }
+                    this.Load(target, workspace);
+                },
+                None => Logger::Log("Cannot find included file '" + entry.includes[i].name + "'.", entry.includes[i].span, LogSeverity::Error)
+            }
+        }
+    }
+
+    pub fn Build(&mut this, workspace: &mut Workspace) {
+        workspace.logger.logs.Clear();
+        this.Parse(workspace);
+        this.broken = !workspace.logger.logs.Empty();
+        this.Collect(workspace.logger);
+        let mut resolver = Resolver(&mut this.index, &workspace.Entry(this.root).tokens);
+
+        for i in 0..this.files.Length() {
+            resolver.Visit(&workspace.Entry(this.members[i]).tokens);
+            resolver.DeclareGlobals(this.files[i]);
+        }
+
+        resolver.ResolvePending();
+
+        for i in 0..this.files.Length() {
+            resolver.Visit(&workspace.Entry(this.members[i]).tokens);
+            resolver.ResolveModules(this.files[i]);
+        }
+
+        this.index.Seal();
+    }
+
+    pub fn Check(&mut this, workspace: &mut Workspace) {
+        if this.checked { return; }
+        this.checked = true;
+        if this.files.Empty() { this.Parse(workspace); }
+        let logger = workspace.logger;
+        logger.logs.Clear();
+        let mut checker = Checker();
+        checker.Check(&this.files);
+        if !this.broken { this.Collect(logger); }
+        logger.logs.Clear();
+        this.GatherScope(checker.global);
+        for module in checker.modules { this.GatherModule(module); }
+
+        for declaration in this.index.declarations {
+            let Some(fact) = this.facts.Get(&(declaration.extent.file, declaration.extent.start)) else { continue; };
+            (declaration.described, declaration.type_text, declaration.width) = (true, fact.type_text.Copy(), fact.width);
+            (declaration.count, declaration.value) = (fact.count, fact.value);
+        }
+
+        this.facts.Clear();
+        for i in 0..this.problems.Length() { this.Narrow(&mut this.problems[i]); }
+    }
+
+    fn GatherModule(&mut this, module: &mut ModuleInfo) {
+        for port in module.ports { this.Record(port); }
+        this.GatherScope(module.scope);
+        for signal in module.signals { this.Record(signal); }
+        let mut previous: Option<&mut Scope> = None;
+
+        for scope in module.scopes {
+            if let Some(previous) = previous { if SameObject(previous, scope) { continue; } }
+            this.GatherScope(scope);
+            previous = Some(scope);
+        }
+    }
+
+    fn GatherScope(&mut this, scope: &mut Scope) {
+        for (_, symbol) in scope.symbols { this.Record(*symbol); }
+    }
+
+    fn LeavesOf(&this, symbol: &mut Symbol) -> usize {
+        if symbol.kind != SymbolKind::Group { return 1; }
+        let mut count: usize = 0;
+        for element in symbol.elements { count += this.LeavesOf(element); }
+        count
+    }
+
+    fn Record(&mut this, symbol: &mut Symbol) {
+        let fact = this.facts.GetOrInsert((symbol.span.file, symbol.span.start), Fact());
+
+        if symbol.kind == SymbolKind::Group {
+            let count = this.LeavesOf(symbol);
+            if count > fact.count { fact.count = count; }
+            return;
+        }
+
+        if symbol.kind == SymbolKind::Module || symbol.kind == SymbolKind::Instance { return; }
+
+        if symbol.kind == SymbolKind::Enumeration {
+            let enumeration = symbol.enumeration.Unwrap();
+            fact.width = enumeration.width;
+
+            for i in 0..enumeration.values.Length() {
+                if i >= enumeration.item.variants.Length() { break; }
+                let span = enumeration.item.variants[i].span;
+                let variant = this.facts.GetOrInsert((span.file, span.start), Fact());
+                (variant.value, variant.width) = (Some(enumeration.values[i]), enumeration.width);
+            }
+
+            return;
+        }
+
+        if symbol._type.IsError() { return; }
+        let description = symbol._type.Describe();
+        let value: Option<i64> = if symbol.kind == SymbolKind::Constant { Some(symbol.value) } else { None };
+
+        if fact.known {
+            if fact.type_text != description { (fact.type_text, fact.width) = (String(), 0); }
+            if fact.value != value { fact.value = None; }
+            return;
+        }
+
+        (fact.known, fact.type_text, fact.value) = (true, description, value);
+        fact.width = if symbol._type.IsArray() { symbol._type.element.Unwrap().BitWidth() } else { symbol._type.BitWidth() };
+    }
+
+    fn Collect(&mut this, logger: &mut Logger) {
+        for log in logger.logs {
+            let Some(span) = log.span else { continue; };
+
+            if log.severity == LogSeverity::Info {
+                if let Some(problem) = this.problems.Back() { problem.related.PushBack((span, log.text.Copy())); }
+                continue;
+            }
+
+            let repeated = this.problems.Iter().Any(|problem| IsSameSpan(problem.span, span) && problem.message == log.text);
+            if repeated { continue; }
+            this.problems.PushBack(Problem(span, log.text.Copy(), if log.severity == LogSeverity::Warning { SEVERITY_WARNING } else { SEVERITY_ERROR }));
+        }
+    }
+
+    fn Narrow(&mut this, problem: &mut Problem) {
+        problem.span = this.Narrowed(problem.span);
+        for i in 0..problem.related.Length() { problem.related[i].0 = this.Narrowed(problem.related[i].0); }
+    }
+
+    fn Narrowed(&this, span: SourceSpan) -> SourceSpan {
+        for declaration in this.index.declarations {
+            if declaration.kind != DeclarationKind::Variable && IsSameSpan(declaration.extent, span) { return declaration.span; }
+        }
+
+        let text = &Sources().File(span.file).Unwrap().text;
+        let mut result = span;
+        let mut end = span.start as usize;
+        while end < span.end as usize && text[end] != b'\n' && text[end] != b'\r' { end += 1; }
+        result.end = end as u32;
+        result
+    }
+}
+
+pub class Workspace {
+    pub logger: &mut Logger,
+    pub entries = Vector<Unique<SourceEntry>>(),
+    keys = Map<String, u32>(),
+    folders = Vector<Folder>(),
+    units = Map<u32, Unique<Unit>>(),
+    linked = false;
+
+    Workspace(&mut this, logger: &mut Logger) {
+        this.logger = logger;
+    }
+
+    pub fn Entry(&this, id: u32) -> &mut SourceEntry {
+        &mut *this.entries[id as usize]
+    }
+
+    pub fn Find(&this, key: &String) -> Option<u32> {
+        this.keys.Lookup(key)
+    }
+
+    pub fn Add(&mut this, path: &String) -> u32 {
+        let key = PathKey(path);
+        if let Some(id) = this.keys.Lookup(&key) { return id; }
+        this.Relink();
+        this.NewEntry(&key, path)
+    }
+
+    fn NewEntry(&mut this, key: &String, path: &String) -> u32 {
+        let id = Sources().Add(path, &String());
+        this.entries.PushBack(Unique<SourceEntry>(id, key, path));
+        this.keys[key.Copy()] = id;
+        id
+    }
+
+    pub fn SetFiles(&mut this, paths: &Vector<String>) {
+        for entry in this.entries { entry.listed = false; }
+
+        for path in paths {
+            let id = this.Add(path);
+            this.Entry(id).listed = true;
+        }
+
+        this.Relink();
+    }
+
+    pub fn FileChanged(&mut this, path: &String, removed: bool) {
+        let key = PathKey(path);
+        let source = path.EndsWith(".vel");
+
+        if !source {
+            for i in 0..this.entries.Length() { if IsBelow(&this.entries[i].key, &key) { this.Refresh(i as u32); } }
+        } else if !removed && this.folders.Iter().Any(|folder| folder.Reaches(&key)) {
+            let id = this.Add(path);
+            this.Entry(id).listed = true;
+        }
+
+        if let Some(id) = this.Find(&key) { this.Refresh(id); }
+        this.Relink();
+    }
+
+    pub fn IsLive(&mut this, id: u32) -> bool {
+        this.Link();
+        this.Entry(id).live
+    }
+
+    pub fn SetFolders(&mut this, folders: Vector<Folder>) {
+        this.folders = folders;
+        this.Relink();
+    }
+
+    pub fn SetText(&mut this, id: u32, text: &String) {
+        let entry = this.Entry(id);
+        let mut before = Vector<String>();
+        let mut targets = Vector<Option<u32>>();
+
+        for inclusion in entry.includes {
+            before.PushBack(inclusion.name.Copy());
+            targets.PushBack(inclusion.target);
+        }
+
+        let known = entry.found && entry.live;
+        entry.SetText(text, this.logger);
+        let mut same = known && before.Length() == entry.includes.Length();
+        for i in 0..entry.includes.Length() { if same && entry.includes[i].name != before[i] { same = false; } }
+
+        if same { for i in 0..targets.Length() { entry.includes[i].target = targets[i]; } }
+
+        if same && this.linked && !this.ResolveIncludes(entry) {
+            this.Forget(id);
+        } else {
+            this.Relink();
+        }
+    }
+
+    pub fn Refresh(&mut this, id: u32) {
+        let entry = this.Entry(id);
+        if entry.version.IsSome() { return; }
+        (entry.loaded, entry.found) = (false, false);
+        this.Relink();
+    }
+
+    pub fn Relink(&mut this) {
+        this.linked = false;
+        this.units.Clear();
+    }
+
+    fn Forget(&mut this, id: u32) {
+        let mut stale = Vector<u32>();
+        for (root, unit) in this.units { if unit.members.Contains(&id) { stale.PushBack(*root); } }
+        for root in stale { this.units.Remove(root); }
+    }
+
+    fn Read(&mut this, entry: &mut SourceEntry) {
+        if entry.loaded { return; }
+        entry.loaded = true;
+
+        match File::ReadText(&entry.path) {
+            Ok(text) => entry.SetText(&text, this.logger),
+            Err(error) => {
+                entry.failure = if FileExists(&entry.path) { Some("Failed to read file '" + entry.path + "': " + error.ToString() + ".") } else { Option<String>::None };
+                entry.tokens.Clear();
+                entry.includes.Clear();
+                Sources().Replace(entry.id, &entry.path, &String());
+            }
+        }
+    }
+
+    fn Existing(&mut this, folder: &str, name: &String) -> Option<u32> {
+        let joined = Path(folder).Join(name).Normalize();
+        if let Some(id) = this.keys.Lookup(&PathKey(joined.Text())) { if this.Entry(id).version.IsSome() { return Some(id); } }
+        if !FileExists(joined.Text()) { return None; }
+        let Ok(path) = AbsolutePath(joined.Text()) else { return None; };
+        let key = PathKey(path.Text());
+        if let Some(id) = this.keys.Lookup(&key) { return Some(id); }
+        Some(this.NewEntry(&key, path.Text()))
+    }
+
+    fn ResolveIncludes(&mut this, entry: &mut SourceEntry) -> bool {
+        let local = Path(&entry.path).Parent().ToString();
+        let mut directories = Vector<String>();
+        directories.PushBack(local);
+
+        for folder in this.folders {
+            if folder.Holds(&entry.key) { for include in folder.includes { directories.PushBack(include.Copy()); } }
+        }
+
+        for folder in this.folders {
+            if !folder.Holds(&entry.key) { for include in folder.includes { directories.PushBack(include.Copy()); } }
+        }
+
+        let mut changed = false;
+
+        for i in 0..entry.includes.Length() {
+            let previous = entry.includes[i].target;
+            entry.includes[i].target = None;
+
+            for directory in directories {
+                if let Some(target) = this.Existing(directory, &entry.includes[i].name) {
+                    entry.includes[i].target = Some(target);
+                    break;
+                }
+            }
+
+            if entry.includes[i].target != previous { changed = true; }
+        }
+
+        changed
+    }
+
+    fn Link(&mut this) {
+        if this.linked { return; }
+        let mut waiting = Vector<u32>();
+
+        for entry in this.entries {
+            entry.live = entry.listed || entry.version.IsSome();
+            entry.includers.Clear();
+            if entry.live { waiting.PushBack(entry.id); }
+        }
+
+        let mut i: usize = 0;
+
+        while i < waiting.Length() {
+            let entry = this.Entry(waiting[i]);
+            this.Read(entry);
+            this.ResolveIncludes(entry);
+            i += 1;
+
+            for inclusion in entry.includes {
+                let Some(target) = inclusion.target else { continue; };
+                let included = this.Entry(target);
+                if target != entry.id && !included.includers.Contains(&entry.id) { included.includers.PushBack(entry.id); }
+                if included.live { continue; }
+                included.live = true;
+                waiting.PushBack(target);
+            }
+        }
+
+        this.linked = true;
+    }
+
+    fn Above(&this, id: u32) -> Vector<u32> {
+        let mut seen = Set<u32>();
+        let mut result = Vector<u32>();
+        seen.Insert(id);
+        result.PushBack(id);
+        let mut i: usize = 0;
+
+        while i < result.Length() {
+            for includer in this.Entry(result[i]).includers { if seen.Insert(*includer) { result.PushBack(*includer); } }
+            i += 1;
+        }
+
+        result
+    }
+
+    fn IsCycleRoot(&this, id: u32) -> bool {
+        for other in this.Above(id) {
+            if other == id { continue; }
+            if other < id || !this.Above(other).Contains(&id) { return false; }
+        }
+
+        true
+    }
+
+    pub fn RootsOf(&mut this, id: u32) -> Vector<u32> {
+        this.Link();
+        let above = this.Above(id);
+        let mut roots = Vector<u32>();
+        let mut uncovered = Set<u32>();
+        let mut waiting = Vector<u32>();
+        for other in above { uncovered.Insert(other); }
+
+        for other in above {
+            if !this.Entry(other).includers.Empty() { continue; }
+            roots.PushBack(other);
+            uncovered.Remove(&other);
+            waiting.PushBack(other);
+        }
+
+        let mut i: usize = 0;
+
+        while i < waiting.Length() {
+            for inclusion in this.Entry(waiting[i]).includes {
+                if let Some(target) = inclusion.target { if uncovered.Remove(&target) { waiting.PushBack(target); } }
+            }
+
+            i += 1;
+        }
+
+        for other in above { if uncovered.Contains(&other) && this.IsCycleRoot(other) { roots.PushBack(other); } }
+        roots
+    }
+
+    fn Built(&mut this, root: u32) -> &mut Unit {
+        this.Link();
+        if let Some(unit) = this.units.Get(&root) { return &mut **unit; }
+        let unit = Unique<Unit>(root);
+        unit.Build(this);
+        this.units[root] = unit;
+        &mut *this.units[root]
+    }
+
+    pub fn UnitOf(&mut this, root: u32) -> &mut Unit {
+        let unit = this.Built(root);
+        unit.Release();
+        unit
+    }
+
+    pub fn CheckedUnit(&mut this, root: u32) -> &mut Unit {
+        let unit = this.Built(root);
+        unit.Check(this);
+        unit.Release();
+        unit
+    }
+
+    pub fn ActiveRoots(&mut this) -> Vector<u32> {
+        let mut roots = Vector<u32>();
+        let mut i: usize = 0;
+
+        while i < this.entries.Length() {
+            if this.entries[i].version.IsSome() {
+                for root in this.RootsOf(i as u32) { if !roots.Contains(root) { roots.PushBack(*root); } }
+            }
+
+            i += 1;
+        }
+
+        roots
+    }
+
+    pub fn AllRoots(&mut this) -> Vector<u32> {
+        this.Link();
+        let mut roots = Vector<u32>();
+
+        for i in 0..this.entries.Length() {
+            if !this.entries[i].live || !this.entries[i].found { continue; }
+            for root in this.RootsOf(i as u32) { if !roots.Contains(root) { roots.PushBack(*root); } }
+        }
+
+        roots
+    }
+}
+
+pub class View {
+    pub workspace: &mut Workspace,
+    pub entry: &mut SourceEntry,
+    pub unit: &mut Unit,
+    pub index: &mut Index;
+
+    View(&mut this, workspace: &mut Workspace, id: u32) {
+        (this.workspace, this.entry) = (workspace, workspace.Entry(id));
+        this.unit = workspace.CheckedUnit(workspace.RootsOf(id)[0]);
+        this.index = &mut this.unit.index;
+    }
+
+    pub fn Offset(&this, position: &Json) -> u32 {
+        OffsetOf(&this.entry.Source().text, position) as u32
+    }
+
+    pub fn At(&this, position: &Json) -> Vector<Reference> {
+        this.index.At(this.entry.id, this.Offset(position))
+    }
+}

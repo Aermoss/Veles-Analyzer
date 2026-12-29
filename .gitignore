@@ -1,4 +1,7 @@
 /node_modules
+/.vscode-test
 /out
+/bin/*
+!/bin/.gitkeep
 package-lock.json
 *.vsix

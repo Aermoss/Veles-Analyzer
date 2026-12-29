@@ -3,23 +3,53 @@ name: Build
 on:
   push:
   workflow_dispatch:
+    inputs:
+      zircon-ref:
+        description: Branch, tag or commit of Zircon to build against.
+        default: main
+      veles-ref:
+        description: Branch, tag or commit of Veles to build against.
+        default: main
 
 permissions:
   contents: read
 
 env:
   VSCE: "@vscode/vsce@4.1.1"
+  ZIRCON_REF: ${{ inputs.zircon-ref || 'main' }}
+  VELES_REF: ${{ inputs.veles-ref || 'main' }}
 
 jobs:
-  package:
-    runs-on: ubuntu-latest
+  server:
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: Veles-Analyzer
 
     steps:
       - name: Checkout source.
         uses: actions/checkout@v7
+        with:
+          path: Veles-Analyzer
+
+      - name: Checkout Zircon.
+        uses: actions/checkout@v7
+        with:
+          repository: Aermoss/Zircon
+          ref: ${{ env.ZIRCON_REF }}
+          path: Zircon
+
+      - name: Checkout Veles.
+        uses: actions/checkout@v7
+        with:
+          repository: Aermoss/Veles
+          ref: ${{ env.VELES_REF }}
+          path: Veles
 
       - name: Check version.
         if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
         run: |
           version=$(node -p "require('./package.json').version")
 
@@ -27,6 +57,87 @@ jobs:
             echo "::error::The tag $GITHUB_REF_NAME does not match the version $version in package.json."
             exit 1
           fi
+
+      - name: Install LLVM.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          choco upgrade llvm -y
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Build servers for Windows.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force ..\servers | Out-Null
+          npm run build-server
+          Copy-Item bin\veles-analyzer.exe ..\servers\windows-amd64.exe
+          ..\Zircon\bin\zirconc.exe server/Main.zir -o ..\servers\windows-arm64.exe -target aarch64-pc-windows-msvc -I../Veles -lDbgHelp -O2
+
+      - name: Compile objects for Linux and macOS.
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $targets = [ordered]@{
+            'linux-amd64' = 'x86_64-unknown-linux-gnu'
+            'linux-arm64' = 'aarch64-unknown-linux-gnu'
+            'darwin-arm64' = 'arm64-apple-macosx11.0'
+          }
+
+          foreach ($name in $targets.Keys) {
+            ..\Zircon\bin\zirconc.exe server/Main.zir -o "..\servers\$name.o" -c -target $targets[$name] -I../Veles -O2
+          }
+
+      - name: Upload servers.
+        uses: actions/upload-artifact@v7
+        with:
+          name: servers
+          path: servers
+          if-no-files-found: error
+
+  package:
+    needs: server
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-amd64
+            target: win32-x64
+            runner: windows-latest
+            server: windows-amd64.exe
+          - platform: windows-arm64
+            target: win32-arm64
+            runner: windows-11-arm
+            server: windows-arm64.exe
+          - platform: linux-amd64
+            target: linux-x64
+            runner: ubuntu-24.04
+            server: linux-amd64.o
+          - platform: linux-arm64
+            target: linux-arm64
+            runner: ubuntu-24.04-arm
+            server: linux-arm64.o
+          - platform: darwin-arm64
+            target: darwin-arm64
+            runner: macos-latest
+            server: darwin-arm64.o
+
+    name: package (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: Veles-Analyzer
+
+    steps:
+      - name: Checkout source.
+        uses: actions/checkout@v7
+        with:
+          path: Veles-Analyzer
 
       - name: Install Node.js.
         uses: actions/setup-node@v7
@@ -37,14 +148,41 @@ jobs:
       - name: Install dependencies.
         run: npm install
 
+      - name: Download servers.
+        uses: actions/download-artifact@v8
+        with:
+          name: servers
+          path: servers
+
       - name: Package extension.
-        run: npx --yes "$VSCE" package
+        env:
+          VELES_ANALYZER_PREBUILT: ../servers/${{ matrix.server }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          npx --yes "$VSCE" package --target ${{ matrix.target }} --out "veles-analyzer-$version-${{ matrix.platform }}.vsix"
+
+      - name: Test server.
+        run: npm test
+
+      - name: Install libraries for Visual Studio Code.
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libasound2t64 libgbm1 libgtk-3-0t64 libnss3 libsecret-1-0 libxkbfile1
+
+      - name: Test extension in Visual Studio Code.
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            xvfb-run -a npm run test-editor -- *.vsix
+          else
+            npm run test-editor -- *.vsix
+          fi
 
       - name: Upload package.
         uses: actions/upload-artifact@v7
         with:
-          name: veles-analyzer
-          path: "*.vsix"
+          name: veles-analyzer-${{ matrix.platform }}
+          path: Veles-Analyzer/*.vsix
           if-no-files-found: error
 
   release:
@@ -56,10 +194,11 @@ jobs:
       contents: write
 
     steps:
-      - name: Download package.
+      - name: Download packages.
         uses: actions/download-artifact@v8
         with:
-          name: veles-analyzer
+          pattern: veles-analyzer-*
+          merge-multiple: true
           path: packages
 
       - name: Create release.
@@ -83,10 +222,11 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Download package.
+      - name: Download packages.
         uses: actions/download-artifact@v8
         with:
-          name: veles-analyzer
+          pattern: veles-analyzer-*
+          merge-multiple: true
           path: packages
 
       - name: Publish to Visual Studio Marketplace.

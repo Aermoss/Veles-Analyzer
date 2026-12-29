@@ -1,0 +1,78 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use server::Protocol::{IntegerField, Object, Put, Text, UriOf};
+use src::Source::{SourceFile, SourceSpan, Sources};
+
+fn UnitsOf(byte: u8) -> u32 {
+    if (byte & 0xC0) == 0x80 { 0 } else if byte >= 0xF0 { 2 } else { 1 }
+}
+
+pub fn CharacterOf(file: &SourceFile, offset: u32) -> u32 {
+    let mut units: u32 = 0;
+    for i in (file.LineStart(file.Line(offset)) as usize)..(offset as usize) { units += UnitsOf(file.text[i]); }
+    units
+}
+
+fn PositionAt(file: &SourceFile, offset: u32) -> Json {
+    let mut result = Object("line", Json::Number(file.Line(offset) as f64));
+    Put(&mut result, "character", Json::Number(CharacterOf(file, offset) as f64));
+    result
+}
+
+pub fn RangeOf(span: SourceSpan) -> Json {
+    let file = Sources().File(span.file).Unwrap();
+    let mut result = Object("start", PositionAt(file, span.start));
+    Put(&mut result, "end", PositionAt(file, span.end));
+    result
+}
+
+pub fn LocationOf(span: SourceSpan) -> Json {
+    let mut result = Object("uri", Text(UriOf(&Sources().File(span.file).Unwrap().path)));
+    Put(&mut result, "range", RangeOf(span));
+    result
+}
+
+pub fn TextOf(span: SourceSpan) -> String {
+    let text = &Sources().File(span.file).Unwrap().text;
+    text.SubString(span.start as usize, (span.end - span.start) as usize)
+}
+
+pub fn OffsetOf(text: &String, position: &Json) -> usize {
+    let line = IntegerField(position, "line").UnwrapOr(0);
+    let character = IntegerField(position, "character").UnwrapOr(0);
+    let mut offset: usize = 0;
+
+    for _ in 0..line {
+        while offset < text.Length() && text[offset] != b'\n' { offset += 1; }
+        if offset == text.Length() { return offset; }
+        offset += 1;
+    }
+
+    let mut units: i64 = 0;
+
+    while offset < text.Length() && text[offset] != b'\n' {
+        if (text[offset] & 0xC0) != 0x80 {
+            if units >= character { break; }
+            units += UnitsOf(text[offset]) as i64;
+        }
+
+        offset += 1;
+    }
+
+    offset
+}

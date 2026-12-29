@@ -1,0 +1,352 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::file::AbsolutePath;
+use std::io::WriteErrorLine;
+use std::json::Json;
+use std::map::Map;
+use std::path::Path;
+use std::proc::Exit;
+use std::ptr::Shared;
+use std::set::Set;
+use std::thrd::Thread;
+use server::Completion::Complete;
+use server::Navigation::{Definition, Highlights, PrepareRename, References, Rename};
+use server::Position::OffsetOf;
+use server::Presentation::{DocumentSymbols, Hover, WorkspaceSymbols};
+use server::Protocol::{Addresses, Field, IntegerField, MessageQueue, MessageReader, Notify, Object, PathKey, PathOf, Put, Refuse, Reply, Text, TextField, UriOf};
+use server::Tokens::{SemanticTokens, TOKEN_MODIFIERS, TOKEN_TYPES};
+use server::Workspace::{Folder, View, Workspace};
+use src::Logger::Logger;
+
+const ANALYSIS_STACK_SIZE: usize = 256 * 1024 * 1024;
+const SETTLE_TIME: u32 = 100;
+const FILE_CHANGED: i64 = 2;
+const FILE_DELETED: i64 = 3;
+const PARSE_ERROR: i32 = -32700;
+const INVALID_REQUEST: i32 = -32600;
+const METHOD_NOT_FOUND: i32 = -32601;
+const REQUEST_FAILED: i32 = -32803;
+const METHODS: &str = "hover definition references documentHighlight documentSymbol semanticTokens/full completion prepareRename rename";
+const FEATURES: &str = "hover definition references documentHighlight documentSymbol workspaceSymbol";
+
+class Publication {
+    pub uri: String,
+    pub text: String = "[]".ToString(),
+    pub version: Option<i64> = None;
+
+    Publication(&mut this, uri: String) {
+        this.uri = uri;
+    }
+}
+
+class Server {
+    queue: &mut MessageQueue,
+    workspace: Workspace,
+    published = Map<u32, Publication>(),
+    initialized = false,
+    dirty = false,
+    busy = false;
+
+    Server(&mut this, queue: &mut MessageQueue, logger: &mut Logger) {
+        (this.queue, this.workspace) = (queue, Workspace(logger));
+    }
+
+    pub fn Run(&mut this) {
+        loop {
+            let messages = this.queue.Take(if this.dirty { Some(SETTLE_TIME) } else { Option<u32>::None });
+            if messages.Empty() && this.dirty { this.Publish(); }
+            for message in messages { this.Handle(message); }
+            this.Report();
+        }
+    }
+
+    fn Report(&mut this) {
+        if !this.initialized || this.busy == this.dirty { return; }
+        this.busy = this.dirty;
+        Notify("$/veles/status", Object("busy", Json::Bool(this.busy)));
+    }
+
+    fn Handle(&mut this, message: &Json) {
+        let Some(method) = TextField(message, "method") else { return; };
+
+        if let Some(id) = message.Get("id") {
+            this.Answer(id, method, message);
+            return;
+        }
+
+        match method {
+            "textDocument/didOpen" => this.Open(message),
+            "textDocument/didChange" => this.Change(message),
+            "textDocument/didClose" => this.Close(message),
+            "workspace/didChangeWatchedFiles" => this.ChangeFiles(message),
+            "workspace/didChangeConfiguration" => { if let Some(settings) = Field(message, "params.settings") { this.Configure(settings); } },
+            _ => {}
+        }
+    }
+
+    fn Answer(&mut this, id: &Json, method: &String, message: &Json) {
+        if method == "initialize" {
+            if let Some(options) = Field(message, "params.initializationOptions") { this.Configure(options); }
+            this.initialized = true;
+            let mut result = Object("capabilities", Capabilities());
+            Put(&mut result, "serverInfo", Object("name", Text("veles-analyzer")));
+            Reply(id, result);
+            return;
+        }
+
+        if method == "shutdown" {
+            Reply(id, Json::Null);
+            return;
+        }
+
+        let Some(parameters) = message.Get("params") else {
+            Refuse(id, INVALID_REQUEST, "The parameters are missing.");
+            return;
+        };
+
+        if method == "workspace/symbol" {
+            Reply(id, WorkspaceSymbols(&mut this.workspace, TextField(parameters, "query").UnwrapOr(&String())));
+            return;
+        }
+
+        if !METHODS.Split(' ').Iter().Any(|known| "textDocument/" + known == method) {
+            Refuse(id, METHOD_NOT_FOUND, "Unknown method '" + method + "'.");
+            return;
+        }
+
+        let Some(target) = this.Target(message) else {
+            Reply(id, Json::Null);
+            return;
+        };
+
+        if !this.workspace.IsLive(target) {
+            Reply(id, Json::Null);
+            return;
+        }
+
+        let view = View(&mut this.workspace, target);
+
+        match method {
+            "textDocument/hover" => Reply(id, Hover(&view, parameters)),
+            "textDocument/definition" => Reply(id, Definition(&view, parameters)),
+            "textDocument/references" => Reply(id, References(&view, parameters)),
+            "textDocument/documentHighlight" => Reply(id, Highlights(&view, parameters)),
+            "textDocument/documentSymbol" => Reply(id, DocumentSymbols(&view)),
+            "textDocument/semanticTokens/full" => Reply(id, SemanticTokens(&view)),
+            "textDocument/completion" => Reply(id, Complete(&view, parameters)),
+            "textDocument/prepareRename" => this.Settle(id, PrepareRename(&view, parameters)),
+            _ => this.Settle(id, Rename(&view, parameters))
+        }
+    }
+
+    fn Settle(&this, id: &Json, result: Result<Json, String>) {
+        match result {
+            Ok(value) => Reply(id, value),
+            Err(reason) => Refuse(id, REQUEST_FAILED, &reason)
+        }
+    }
+
+    fn Configure(&mut this, options: &Json) {
+        let mut folders = Vector<Folder>();
+        let mut addresses = Vector<(String, String)>();
+
+        for project in Items(options, "projects") {
+            let Some(given) = TextField(project, "folder") else { continue; };
+            let path = if given.Empty() { String() } else { Full(given) };
+            let mut folder = Folder(&path);
+            for include in Items(project, "includePaths") { if let Some(include) = include.AsText() { folder.includes.PushBack(Full(include)); } }
+            if !path.Empty() { addresses.PushBack((path, given.Copy())); }
+            folders.PushBack(folder);
+        }
+
+        Addresses().SetFolders(&addresses);
+        this.workspace.SetFolders(folders);
+
+        let mut paths = Vector<String>();
+        for file in Items(options, "files") { if let Some(path) = file.AsText() { paths.PushBack(Full(path)); } }
+        this.workspace.SetFiles(&paths);
+
+        this.dirty = true;
+    }
+
+    fn Target(&mut this, message: &Json) -> Option<u32> {
+        let path = PathOf(TextField(message, "params.textDocument.uri")?)?;
+        this.workspace.Find(&PathKey(&path))
+    }
+
+    fn Open(&mut this, message: &Json) {
+        let (Some(uri), Some(text)) = (TextField(message, "params.textDocument.uri"), TextField(message, "params.textDocument.text")) else { return; };
+        let Some(path) = PathOf(uri) else { return; };
+        let id = this.workspace.Add(&path);
+        Addresses().Open(&PathKey(&path), uri);
+        this.workspace.Entry(id).version = Some(IntegerField(message, "params.textDocument.version").UnwrapOr(0));
+        this.workspace.SetText(id, text);
+        this.dirty = true;
+    }
+
+    fn Change(&mut this, message: &Json) {
+        let Some(id) = this.Target(message) else { return; };
+        let entry = this.workspace.Entry(id);
+        if entry.version.IsNone() { return; }
+        let mut text = entry.Source().text.Copy();
+        for change in Items(message, "params.contentChanges") { text = Applied(&text, change); }
+        entry.version = Some(IntegerField(message, "params.textDocument.version").UnwrapOr(0));
+        this.workspace.SetText(id, &text);
+        this.dirty = true;
+    }
+
+    fn Close(&mut this, message: &Json) {
+        let Some(id) = this.Target(message) else { return; };
+        let entry = this.workspace.Entry(id);
+        entry.version = None;
+        Addresses().Close(&entry.key);
+        this.workspace.Refresh(id);
+        this.dirty = true;
+    }
+
+    fn ChangeFiles(&mut this, message: &Json) {
+        for change in Items(message, "params.changes") {
+            let Some(uri) = TextField(change, "uri") else { continue; };
+            let Some(path) = PathOf(uri) else { continue; };
+            this.workspace.FileChanged(&path, IntegerField(change, "type").UnwrapOr(FILE_CHANGED) == FILE_DELETED);
+        }
+
+        this.dirty = true;
+    }
+
+    fn Publish(&mut this) {
+        this.dirty = false;
+        let mut files = Map<u32, Vector<Json>>();
+        let mut seen = Set<String>();
+
+        for root in this.workspace.ActiveRoots() {
+            let unit = this.workspace.CheckedUnit(*root);
+            for member in unit.members { files.GetOrInsert(*member, Vector<Json>()); }
+
+            for problem in unit.problems {
+                let item = problem.ToJson();
+                if !seen.Insert(String::FromInteger(problem.span.file as u64) + item.ToString()) { continue; }
+                files.GetOrInsert(problem.span.file, Vector<Json>()).PushBack(item);
+            }
+        }
+
+        for (id, _) in this.published { files.GetOrInsert(*id, Vector<Json>()); }
+        for (id, items) in files { this.PublishFile(*id, items); }
+    }
+
+    fn PublishFile(&mut this, id: u32, items: &Vector<Json>) {
+        let entry = this.workspace.Entry(id);
+        let uri = UriOf(&entry.path);
+        let text = Json::Array(items.Copy()).ToString();
+        let publication = this.published.GetOrInsert(id, Publication(uri.Copy()));
+        if publication.text == text && publication.version == entry.version && publication.uri == uri { return; }
+
+        if publication.uri != uri && publication.text != "[]" {
+            let mut previous = Object("diagnostics", Json::Array(Vector<Json>()));
+            Put(&mut previous, "uri", Text(&publication.uri));
+            Notify("textDocument/publishDiagnostics", previous);
+        }
+
+        (publication.text, publication.version, publication.uri) = (text, entry.version, uri.Copy());
+        let mut parameters = Object("diagnostics", Json::Array(items.Copy()));
+        Put(&mut parameters, "uri", Text(&uri));
+        if let Some(version) = entry.version { Put(&mut parameters, "version", Json::Number(version as f64)); }
+        Notify("textDocument/publishDiagnostics", parameters);
+    }
+}
+
+fn Items(message: &Json, path: &str) -> Vector<Json> {
+    let Some(value) = Field(message, path) else { return Vector<Json>(); };
+    let Some(items) = value.AsArray() else { return Vector<Json>(); };
+    items.Copy()
+}
+
+fn Full(path: &String) -> String {
+    AbsolutePath(path).UnwrapOr(Path(path)).Normalize().ToString()
+}
+
+fn Capabilities() -> Json {
+    let mut synchronization = Object("openClose", Json::Bool(true));
+    Put(&mut synchronization, "change", Json::Number(2.0));
+    let mut legend = Object("tokenTypes", Names(TOKEN_TYPES));
+    Put(&mut legend, "tokenModifiers", Names(TOKEN_MODIFIERS));
+    let mut tokens = Object("legend", legend);
+    Put(&mut tokens, "full", Json::Bool(true));
+    let mut result = Object("textDocumentSync", synchronization);
+    Put(&mut result, "semanticTokensProvider", tokens);
+    Put(&mut result, "completionProvider", Object("triggerCharacters", Names(". : < ,")));
+    Put(&mut result, "renameProvider", Object("prepareProvider", Json::Bool(true)));
+    for feature in FEATURES.Split(' ') { Put(&mut result, &(feature + "Provider"), Json::Bool(true)); }
+    result
+}
+
+fn Names(text: &str) -> Json {
+    let mut names = Vector<Json>();
+    for name in text.Split(' ') { names.PushBack(Text(name)); }
+    Json::Array(names)
+}
+
+fn Applied(text: &String, change: &Json) -> String {
+    let Some(inserted) = TextField(change, "text") else { return text.Copy(); };
+    let (Some(first), Some(last)) = (Field(change, "range.start"), Field(change, "range.end")) else { return inserted.Copy(); };
+    let (start, end) = (OffsetOf(text, first), OffsetOf(text, last));
+    if end < start { return text.Copy(); }
+    text.SubString(0, start) + inserted + text.SubString(end)
+}
+
+fn Main(_args: Vector<String>) -> i32 {
+    let queue = Shared<MessageQueue>();
+    let messages = queue.Copy();
+
+    let analysis = Thread::Spawn(move || {
+        let mut logger = Logger("veles-analyzer".ToString());
+        logger.quiet = true;
+        Server(&mut **messages, &mut logger).Run();
+    }, ANALYSIS_STACK_SIZE);
+
+    if !analysis.Started() {
+        WriteErrorLine("Failed to start the analysis thread.");
+        return 1;
+    }
+
+    let mut reader = MessageReader();
+    let mut stopping = false;
+
+    while let Some(text) = reader.Next() {
+        let message = match Json::Parse(&text) {
+            Ok(message) => message,
+            Err(_) => {
+                Refuse(&Json::Null, PARSE_ERROR, "The message is not valid JSON.");
+                continue;
+            }
+        };
+
+        if !message.IsObject() {
+            Refuse(&Json::Null, INVALID_REQUEST, "The message is not an object.");
+            continue;
+        }
+
+        if let Some(method) = TextField(&message, "method") {
+            if method == "exit" { Exit(if stopping { 0 } else { 1 }); }
+            if method == "shutdown" { stopping = true; }
+        }
+
+        queue.Push(message, false);
+    }
+
+    Exit(1);
+}

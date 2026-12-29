@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { LanguageFeatures } from "./features";
+import { AnalyzerServer, ServerOptions } from "./server";
 
 const IDENTIFIER = "[A-Za-z_][A-Za-z0-9_]*";
 const DIAGNOSTIC_PATTERN = /^(.*):(\d+):(\d+): (Error|Fatal Error|Warning|Info): (.+)$/;
@@ -372,6 +374,16 @@ function samePath(a: string, b: string): boolean {
     return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 }
 
+const IGNORED_FOLDER = /[\\/](?:\.claude|\.git|node_modules)(?:[\\/]|$)/;
+
+function findServer(extensionPath: string): string | undefined {
+    const configured = vscode.workspace.getConfiguration("veles").get<string>("serverPath");
+    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+    const candidates = configured ? [path.resolve(folder, configured)] : [];
+    candidates.push(path.join(extensionPath, "bin", process.platform === "win32" ? "veles-analyzer.exe" : "veles-analyzer"));
+    return candidates.find(executableFile);
+}
+
 export function activate(context: vscode.ExtensionContext): void {
     const diagnostics = vscode.languages.createDiagnosticCollection("veles");
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -420,7 +432,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     function includePaths(folder: vscode.WorkspaceFolder | undefined): string[] {
         const configured = vscode.workspace.getConfiguration("veles", folder?.uri).get<string[]>("includePaths") || [];
-        return configured.filter(Boolean).map(entry => path.resolve(folder?.uri.fsPath || "", entry));
+        return configured.filter(entry => entry && (folder || path.isAbsolute(entry))).map(entry => path.resolve(folder?.uri.fsPath || "", entry));
     }
 
     function resolveInclude(name: string, document: vscode.TextDocument): string | undefined {
@@ -435,6 +447,130 @@ export function activate(context: vscode.ExtensionContext): void {
         return undefined;
     }
 
+    async function findSources(): Promise<Map<string, vscode.Uri>> {
+        const uris = new Map<string, vscode.Uri>();
+        const excluded = "{**/.claude/**,**/.git/**,**/node_modules/**}";
+
+        for (const uri of await vscode.workspace.findFiles("**/*.vel", excluded)) uris.set(uri.toString(), uri);
+
+        for (const folder of [undefined, ...(vscode.workspace.workspaceFolders || [])]) {
+            for (const include of includePaths(folder)) {
+                for (const uri of await vscode.workspace.findFiles(new vscode.RelativePattern(vscode.Uri.file(include), "**/*.vel"), excluded)) {
+                    uris.set(uri.toString(), uri);
+                }
+            }
+        }
+
+        return uris;
+    }
+
+    const server = new AnalyzerServer(context.globalStorageUri.fsPath, diagnostics, output, () => {
+        for (const document of vscode.workspace.textDocuments) checkDocument(document);
+    });
+
+    const features = new LanguageFeatures(server, selector, { hover: wordHover, describe: describeWord });
+    context.subscriptions.push(server, features);
+    let configurations = 0;
+    let configured = false;
+
+    const folderWatchers = new Map<string, vscode.Disposable>();
+
+    function reportFile(uri: vscode.Uri, type: number): void {
+        const open = vscode.workspace.textDocuments.some(document => document.uri.toString() === uri.toString());
+        if (IGNORED_FOLDER.test(uri.fsPath) && !open) return;
+        invalidateIndex();
+        server.fileChanged(uri, type);
+    }
+
+    function watch(pattern: vscode.GlobPattern): vscode.Disposable {
+        const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+
+        return vscode.Disposable.from(
+            watcher,
+            watcher.onDidCreate(uri => reportFile(uri, 1)),
+            watcher.onDidChange(uri => reportFile(uri, 2)),
+            watcher.onDidDelete(uri => reportFile(uri, 3))
+        );
+    }
+
+    async function reportFolder(folder: string): Promise<void> {
+        const entries = await fs.promises.readdir(folder, { withFileTypes: true }).catch(() => []);
+
+        for (const entry of entries) {
+            const file = path.join(folder, entry.name);
+            if (entry.isFile() && entry.name.endsWith(".vel")) reportFile(vscode.Uri.file(file), 1);
+            if (entry.isDirectory() && !IGNORED_FOLDER.test(file)) await reportFolder(file);
+        }
+    }
+
+    function watchSubfolders(pattern: vscode.GlobPattern): vscode.Disposable {
+        const watcher = vscode.workspace.createFileSystemWatcher(pattern, false, true, false);
+        const isFolder = (uri: vscode.Uri) => !path.extname(uri.fsPath) && !IGNORED_FOLDER.test(uri.fsPath);
+
+        return vscode.Disposable.from(
+            watcher,
+            watcher.onDidCreate(uri => { if (isFolder(uri)) void reportFolder(uri.fsPath); }),
+            watcher.onDidDelete(uri => { if (isFolder(uri)) reportFile(uri, 3); })
+        );
+    }
+
+    function repositoryOf(file: string): string | undefined {
+        for (let directory = path.dirname(file); ; directory = path.dirname(directory)) {
+            if (fs.existsSync(path.join(directory, ".git"))) return directory;
+            if (directory === path.dirname(directory)) return undefined;
+        }
+    }
+
+    function watchFolders(): void {
+        const wanted = new Map<string, [string, string]>();
+
+        const add = (directory: string, pattern: string) => {
+            if (!vscode.workspace.getWorkspaceFolder(vscode.Uri.file(directory))) wanted.set(directory + "|" + pattern, [directory, pattern]);
+        };
+
+        for (const folder of [undefined, ...(vscode.workspace.workspaceFolders || [])]) {
+            for (const directory of includePaths(folder)) add(directory, "**/*.vel");
+        }
+
+        for (const document of vscode.workspace.textDocuments) {
+            if (document.languageId !== "veles" || document.uri.scheme !== "file") continue;
+            const repository = repositoryOf(document.uri.fsPath);
+            add(repository || path.dirname(document.uri.fsPath), repository ? "**/*.vel" : "*.vel");
+        }
+
+        for (const [key, watcher] of folderWatchers) {
+            if (wanted.has(key)) continue;
+            watcher.dispose();
+            folderWatchers.delete(key);
+        }
+
+        for (const [key, [directory, pattern]] of wanted) {
+            if (folderWatchers.has(key)) continue;
+            const base = vscode.Uri.file(directory);
+            const watcher = watch(new vscode.RelativePattern(base, pattern));
+            folderWatchers.set(key, pattern === "*.vel" ? watcher : vscode.Disposable.from(watcher, watchSubfolders(new vscode.RelativePattern(base, "**"))));
+        }
+    }
+
+    async function configureServer(): Promise<void> {
+        watchFolders();
+        const current = ++configurations;
+        const executable = findServer(context.extensionPath);
+
+        const options: ServerOptions = {
+            projects: [
+                ...(vscode.workspace.workspaceFolders || []).map(folder => ({ folder: folder.uri.fsPath, includePaths: includePaths(folder) })),
+                { folder: "", includePaths: includePaths(undefined) }
+            ],
+            files: executable ? [...(await findSources()).values()].map(uri => uri.fsPath) : []
+        };
+
+        if (current !== configurations) return;
+        configured = true;
+        server.configure(executable, options);
+        for (const document of vscode.workspace.textDocuments) checkDocument(document);
+    }
+
     function invalidateIndex(): void {
         workspaceIndexRevision++;
         workspaceIndex = undefined;
@@ -446,18 +582,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const revision = workspaceIndexRevision;
 
         workspaceIndexBuild = (async () => {
-            const uris = new Map<string, vscode.Uri>();
-            const excluded = "{**/.claude/**,**/.git/**,**/node_modules/**}";
-
-            for (const uri of await vscode.workspace.findFiles("**/*.vel", excluded)) uris.set(uri.toString(), uri);
-
-            for (const folder of vscode.workspace.workspaceFolders || []) {
-                for (const include of includePaths(folder)) {
-                    for (const uri of await vscode.workspace.findFiles(new vscode.RelativePattern(vscode.Uri.file(include), "**/*.vel"), excluded)) {
-                        uris.set(uri.toString(), uri);
-                    }
-                }
-            }
+            const uris = await findSources();
 
             for (const document of vscode.workspace.textDocuments) {
                 if (document.languageId === "veles" && document.uri.scheme === "file") uris.set(document.uri.toString(), document.uri);
@@ -627,7 +752,34 @@ export function activate(context: vscode.ExtensionContext): void {
         return markdown;
     }
 
-    context.subscriptions.push(vscode.languages.registerHoverProvider(selector, {
+    function describe(word: string): vscode.MarkdownString | undefined {
+        const builtin = BUILTINS[word];
+
+        if (builtin) {
+            const markdown = new vscode.MarkdownString();
+            markdown.appendCodeblock(builtin.label, "veles");
+            markdown.appendMarkdown(builtin.documentation);
+            return markdown;
+        }
+
+        const description = builtinTypeDoc(word) || KEYWORD_DOCS[word];
+        return description ? new vscode.MarkdownString(description) : undefined;
+    }
+
+    function wordHover(document: vscode.TextDocument, position: vscode.Position): vscode.Hover | undefined {
+        const range = document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
+        if (!range || maskNonCode(document.getText())[document.offsetAt(range.start)] === " ") return undefined;
+        const markdown = describe(document.getText(range));
+        return markdown && new vscode.Hover(markdown, range);
+    }
+
+    function describeWord(item: vscode.CompletionItem): void {
+        if (item.documentation || typeof item.label !== "string") return;
+        item.detail = item.detail || BUILTINS[item.label]?.label;
+        item.documentation = describe(item.label);
+    }
+
+    features.fallback("hoverProvider", () => vscode.languages.registerHoverProvider(selector, {
         async provideHover(document, position) {
             const context = await contextAt(document, position);
             if (!context || !context.word) return undefined;
@@ -645,21 +797,12 @@ export function activate(context: vscode.ExtensionContext): void {
                 return new vscode.Hover(markdown, context.range);
             }
 
-            const builtin = BUILTINS[word];
-
-            if (builtin) {
-                const markdown = new vscode.MarkdownString();
-                markdown.appendCodeblock(builtin.label, "veles");
-                markdown.appendMarkdown(builtin.documentation);
-                return new vscode.Hover(markdown, context.range);
-            }
-
-            const description = builtinTypeDoc(word) || KEYWORD_DOCS[word];
-            return description ? new vscode.Hover(new vscode.MarkdownString(description), context.range) : undefined;
+            const markdown = describe(word);
+            return markdown && new vscode.Hover(markdown, context.range);
         }
     }));
 
-    context.subscriptions.push(vscode.languages.registerDefinitionProvider(selector, {
+    features.fallback("definitionProvider", () => vscode.languages.registerDefinitionProvider(selector, {
         async provideDefinition(document, position) {
             const context = await contextAt(document, position);
             if (!context) return undefined;
@@ -688,7 +831,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return item;
     }
 
-    context.subscriptions.push(vscode.languages.registerCompletionItemProvider(selector, {
+    features.fallback("completionProvider", () => vscode.languages.registerCompletionItemProvider(selector, {
         async provideCompletionItems(document, position, token, completion) {
             const context = await contextAt(document, position);
             if (!context) return undefined;
@@ -798,7 +941,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
     }));
 
-    context.subscriptions.push(vscode.languages.registerDocumentSymbolProvider(selector, {
+    features.fallback("documentSymbolProvider", () => vscode.languages.registerDocumentSymbolProvider(selector, {
         provideDocumentSymbols(document) {
             const index = indexSource(document.uri, document.getText());
 
@@ -900,7 +1043,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     function checkDocument(document: vscode.TextDocument): void {
-        if (document.languageId !== "veles" || document.uri.scheme !== "file") return;
+        if (!configured || server.active || document.languageId !== "veles" || document.uri.scheme !== "file") return;
         const uri = document.uri.toString();
         const generation = (generations.get(uri) || 0) + 1;
         generations.set(uri, generation);
@@ -924,7 +1067,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         execFile(compiler, args, { cwd, timeout: 15000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
-            if (generations.get(uri) !== generation) return;
+            if (server.active || generations.get(uri) !== generation) return;
 
             if (error && error.killed) {
                 reportCompilerIssue("compiler-timeout", "The Veles compiler did not finish within 15 seconds.");
@@ -986,8 +1129,9 @@ export function activate(context: vscode.ExtensionContext): void {
             if (error) {
                 output.clear();
                 output.append(text.replace(ANSI_ESCAPE, ""));
-                diagnostics.set(document.uri, parseDiagnostics(text, document, cwd));
-                void vscode.window.showErrorMessage(`Compiling ${path.basename(document.uri.fsPath)} failed; see the Problems panel.`);
+                if (server.active) output.show(true);
+                else diagnostics.set(document.uri, parseDiagnostics(text, document, cwd));
+                void vscode.window.showErrorMessage(`Compiling ${path.basename(document.uri.fsPath)} failed; see the ${server.active ? "output" : "Problems panel"}.`);
                 return;
             }
 
@@ -1011,28 +1155,30 @@ export function activate(context: vscode.ExtensionContext): void {
             clearTimeout(timers.get(uri));
             timers.delete(uri);
             generations.set(uri, (generations.get(uri) || 0) + 1);
-            diagnostics.delete(document.uri);
+            if (!server.active) diagnostics.delete(document.uri);
         }),
         vscode.workspace.onDidChangeConfiguration(event => {
             if (event.affectsConfiguration("veles")) {
                 invalidateIndex();
                 contentsSupported = true;
-                for (const document of vscode.workspace.textDocuments) checkDocument(document);
+                void configureServer();
             }
         }),
-        vscode.workspace.onDidChangeWorkspaceFolders(invalidateIndex)
+        vscode.workspace.onDidChangeWorkspaceFolders(() => {
+            invalidateIndex();
+            void configureServer();
+        })
     );
 
-    const watcher = vscode.workspace.createFileSystemWatcher("**/*.vel");
     context.subscriptions.push(
-        watcher,
-        watcher.onDidCreate(invalidateIndex),
-        watcher.onDidChange(invalidateIndex),
-        watcher.onDidDelete(invalidateIndex)
+        watch("**/*.vel"),
+        watchSubfolders("**"),
+        vscode.workspace.onDidOpenTextDocument(watchFolders),
+        vscode.workspace.onDidCloseTextDocument(watchFolders),
+        { dispose: () => folderWatchers.forEach(watcher => watcher.dispose()) }
     );
 
-    void getWorkspaceIndex();
-    for (const document of vscode.workspace.textDocuments) checkDocument(document);
+    void configureServer();
 }
 
 export function deactivate(): void {}

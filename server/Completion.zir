@@ -1,0 +1,579 @@
+/*
+ * Copyright 2026 Yusuf Rençber
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use std::json::Json;
+use std::set::Set;
+use server::Index::{Declaration, DeclarationKind, Holds, Index, PortDirection};
+use server::Presentation::{Describe, Described, Markdown, TypeOf};
+use server::Protocol::{Object, Put, Text};
+use server::Workspace::View;
+use src::Token::{Token, TokenType};
+
+const KIND_FUNCTION: f64 = 3.0;
+const KIND_FIELD: f64 = 5.0;
+const KIND_VARIABLE: f64 = 6.0;
+const KIND_MODULE: f64 = 9.0;
+const KIND_ENUMERATION: f64 = 13.0;
+const KIND_KEYWORD: f64 = 14.0;
+const KIND_VARIANT: f64 = 20.0;
+const KIND_CONSTANT: f64 = 21.0;
+const KIND_TYPE: f64 = 25.0;
+const SNIPPET_FORMAT: f64 = 2.0;
+const BUILTIN_TYPES: &str = "bool clock reset u2 u4 u8 u16 u32 u64 i8 i16 i32 i64";
+const BUILTIN_FUNCTIONS: &str = "cat rep any all parity clog2";
+
+enum Place: u8 {
+    Nothing, Top, Item, Statement, Value, Type, Direction
+}
+
+class Completer {
+    view: &View,
+    index: &Index,
+    tokens: &Vector<Token>,
+    offset: u32,
+    count: usize,
+    scope: u32 = 0,
+    items = Vector<Json>(),
+    seen = Set<String>();
+
+    Completer(&mut this, view: &View, offset: u32) {
+        (this.view, this.index, this.tokens, this.offset) = (view, view.index, &view.entry.tokens, offset);
+        this.count = 0;
+        while this.count < this.tokens.Length() && this.tokens[this.count].span.start < offset { this.count += 1; }
+        if this.count > 0 && this.IsWordAt(this.count - 1) && this.tokens[this.count - 1].span.end >= offset { this.count -= 1; }
+        this.scope = this.ScopeHere();
+    }
+
+    fn IsWordAt(&this, position: usize) -> bool {
+        this.tokens[position]._type == TokenType::Identifier || this.view.entry.Source().text[this.tokens[position].span.start as usize].IsAsciiLetter()
+    }
+
+    fn KindAt(&this, distance: usize) -> TokenType {
+        if distance > this.count { TokenType::EndOfFile } else { this.tokens[this.count - distance]._type }
+    }
+
+    fn IsOpening(&this, _type: TokenType) -> bool {
+        _type == TokenType::LeftBrace || _type == TokenType::LeftParen || _type == TokenType::LeftBracket || _type == TokenType::PreprocessorStart
+    }
+
+    fn IsClosing(&this, _type: TokenType) -> bool {
+        _type == TokenType::RightBrace || _type == TokenType::RightParen || _type == TokenType::RightBracket
+    }
+
+    fn OpeningBefore(&this, position: usize) -> Option<usize> {
+        let mut depth: usize = 0;
+        let mut current = position;
+
+        while current > 0 {
+            current -= 1;
+            let _type = this.tokens[current]._type;
+            if this.IsClosing(_type) { depth += 1; }
+            if !this.IsOpening(_type) { continue; }
+            if depth == 0 { return Some(current); }
+            depth -= 1;
+        }
+
+        None
+    }
+
+    fn ScopeHere(&this) -> u32 {
+        let mut outermost: Option<usize> = None;
+        let mut current = this.OpeningBefore(this.count);
+
+        while let Some(opening) = current {
+            outermost = current;
+            current = this.OpeningBefore(opening);
+        }
+
+        let mut module: u32 = 0;
+
+        if let Some(opening) = outermost {
+            if this.tokens[opening]._type != TokenType::LeftBrace { return 0; }
+            let mut start = opening;
+            while start > 0 && this.tokens[start]._type != TokenType::Module { start -= 1; }
+
+            for i in 1..this.index.scopes.Length() {
+                let scope = &this.index.scopes[i];
+                if module == 0 && scope.extent.file == this.view.entry.id && scope.extent.start == this.tokens[start].span.start { module = i as u32; }
+            }
+        }
+
+        let inner = this.index.ScopeAt(this.view.entry.id, this.offset);
+        let mut parent = Some(inner);
+
+        while let Some(scope) = parent {
+            if scope == module { return inner; }
+            parent = this.index.scopes[scope as usize].parent;
+        }
+
+        module
+    }
+
+    fn IsQuiet(&this) -> bool {
+        let text = &this.view.entry.Source().text;
+        let mut current: usize = 0;
+
+        for token in this.tokens {
+            if token.span.start >= this.offset { break; }
+            if token.span.end > this.offset { return token._type == TokenType::String; }
+            if token.span.end == this.offset && token._type == TokenType::Integer { return true; }
+            current = token.span.end as usize;
+        }
+
+        let mut line = false;
+        let mut block = false;
+
+        while current < this.offset as usize {
+            if line {
+                if text[current] == b'\n' { line = false; }
+            } else if block {
+                if text[current] == b'*' && current + 1 < this.offset as usize && text[current + 1] == b'/' {
+                    block = false;
+                    current += 1;
+                }
+            } else if text[current] == b'/' && current + 1 < this.offset as usize {
+                line = text[current + 1] == b'/';
+                block = text[current + 1] == b'*';
+                current += 1;
+            }
+
+            current += 1;
+        }
+
+        line || block
+    }
+
+    fn IsFollowed(&this, next: u8) -> bool {
+        let mut position = this.count;
+        if position < this.tokens.Length() && this.tokens[position].span.start < this.offset { position += 1; }
+        if position >= this.tokens.Length() { return false; }
+
+        match this.tokens[position]._type {
+            TokenType::Colon => next == b':',
+            TokenType::LeftParen => next == b'(',
+            TokenType::LeftBrace | TokenType::Less => next == b' ',
+            _ => false
+        }
+    }
+
+    fn Add(&mut this, label: &String, kind: f64, detail: &str, documentation: Option<String>, group: u32, insertion: Option<String>) {
+        if !this.seen.Insert(label.Copy()) { return; }
+        let mut item = Object("label", Text(label));
+        Put(&mut item, "kind", Json::Number(kind));
+        if !detail.Empty() { Put(&mut item, "detail", Text(detail)); }
+        if let Some(documentation) = documentation { Put(&mut item, "documentation", Markdown(documentation)); }
+        Put(&mut item, "sortText", Text(String::FromInteger(group as u64) + "_" + label));
+
+        if let Some(insertion) = insertion {
+            if !this.IsFollowed(insertion[label.Length()]) {
+                Put(&mut item, "insertText", Text(&insertion));
+                Put(&mut item, "insertTextFormat", Json::Number(SNIPPET_FORMAT));
+            }
+        }
+
+        this.items.PushBack(item);
+    }
+
+    fn KindOf(&this, declaration: &Declaration) -> f64 {
+        match declaration.kind {
+            DeclarationKind::Module | DeclarationKind::Instance => KIND_MODULE,
+            DeclarationKind::Port => KIND_FIELD,
+            DeclarationKind::Enumeration => KIND_ENUMERATION,
+            DeclarationKind::Variant => KIND_VARIANT,
+            DeclarationKind::Constant | DeclarationKind::Variable => KIND_CONSTANT,
+            DeclarationKind::Alias | DeclarationKind::Parameter => KIND_TYPE,
+            _ => KIND_VARIABLE
+        }
+    }
+
+    fn AddDeclaration(&mut this, target: u32, group: u32, insertion: Option<String>) {
+        let declaration = Described(this.index, target);
+
+        let detail = if let Some(module) = declaration.module {
+            this.index.Declared(module).name.Copy()
+        } else if declaration.type_text != "integer" {
+            TypeOf(declaration)
+        } else if let Some(value) = declaration.value {
+            String::FromInteger(value)
+        } else {
+            String()
+        };
+
+        this.Add(&declaration.name, this.KindOf(declaration), &detail, Some(Describe(this.index, declaration)), group, insertion);
+    }
+
+    fn AddWords(&mut this, words: &str, kind: f64, group: u32) {
+        for word in words.Split(' ') { this.Add(word.ToString(), kind, "", None, group, None); }
+    }
+
+    fn AddVisible(&mut this, types: bool) {
+        let mut current = Some(this.scope);
+
+        while let Some(id) = current {
+            let scope = &this.index.scopes[id as usize];
+
+            for (_, target) in scope.names {
+                let kind = this.index.Declared(*target).kind;
+                let named = kind == DeclarationKind::Enumeration || kind == DeclarationKind::Alias;
+                if kind == DeclarationKind::Module || (types && !named) || (!types && kind == DeclarationKind::Alias) { continue; }
+                this.AddDeclaration(*target, if id == 0 { 2 } else { 1 }, None);
+            }
+
+            current = scope.parent;
+        }
+    }
+
+    fn AddValues(&mut this) {
+        this.AddVisible(false);
+        for name in BUILTIN_FUNCTIONS.Split(' ') { this.Add(name.ToString(), KIND_FUNCTION, "", None, 3, Some(name + "($0)")); }
+        this.AddWords("if true false", KIND_KEYWORD, 4);
+    }
+
+    fn Defaults(&this, port: &Declaration) -> bool {
+        port.type_text == "clock" || port.type_text == "reset"
+    }
+
+    fn AddModules(&mut this) {
+        for (_, target) in this.index.scopes[0].names {
+            let module = this.index.Declared(*target);
+            if module.kind != DeclarationKind::Module || Holds(module.extent, this.view.entry.id, this.offset) { continue; }
+            let mut text = module.name + " {";
+            let mut count: usize = 0;
+
+            for child in module.children {
+                let port = this.index.Declared(*child);
+                if port.kind != DeclarationKind::Port || port.direction == PortDirection::Output || this.Defaults(port) || (port.conditional && !port.described) { continue; }
+                count += 1;
+                text += (if count == 1 { "\n\t" } else { ",\n\t" }) + port.name + ": $" + String::FromInteger(count as u64);
+            }
+
+            this.AddDeclaration(*target, 2, Some(text + (if count == 0 { "}" } else { "\n}" })));
+        }
+    }
+
+    fn InstanceBefore(&this, position: usize) -> Option<u32> {
+        let mut current = position;
+
+        while current > 0 && this.tokens[current - 1]._type == TokenType::RightBracket {
+            current = this.OpeningBefore(current - 1)?;
+        }
+
+        if current == 0 || this.tokens[current - 1]._type != TokenType::Identifier { return None; }
+        let target = this.index.Lookup(this.scope, &this.tokens[current - 1].Text())?;
+        Described(this.index, target).module
+    }
+
+    fn AddOutputs(&mut this) {
+        let Some(module) = this.InstanceBefore(this.count - 1) else { return; };
+
+        for child in this.index.Declared(module).children {
+            let port = this.index.Declared(*child);
+            if port.kind == DeclarationKind::Port && port.IsReadable() && (!port.conditional || port.described) { this.AddDeclaration(*child, 1, None); }
+        }
+    }
+
+    fn AddVariants(&mut this) {
+        if this.KindAt(2) != TokenType::Identifier { return; }
+        let Some(target) = this.index.Lookup(this.scope, &this.tokens[this.count - 2].Text()) else { return; };
+        if this.index.Declared(target).kind != DeclarationKind::Enumeration { return; }
+        for child in Described(this.index, target).children { this.AddDeclaration(*child, 1, None); }
+    }
+
+    fn ParametersOpening(&this, closing: usize) -> Option<usize> {
+        let mut current = closing;
+
+        while current > 0 {
+            current -= 1;
+            let _type = this.tokens[current]._type;
+            if _type == TokenType::Less { return Some(current); }
+            if _type == TokenType::Semicolon || _type == TokenType::LeftBrace || _type == TokenType::RightBrace { return None; }
+        }
+
+        None
+    }
+
+    fn InstantiatedAt(&this, position: usize) -> Option<u32> {
+        if position < 2 || this.tokens[position - 1]._type != TokenType::Identifier || this.tokens[position - 2]._type != TokenType::Assign { return None; }
+        let target = this.index.LookupLocal(0, &this.tokens[position - 1].Text())?;
+        if this.index.Declared(target).kind == DeclarationKind::Module { Some(target) } else { None }
+    }
+
+    fn InstantiatedBy(&this, brace: usize) -> Option<u32> {
+        if brace > 0 && this.tokens[brace - 1]._type == TokenType::Greater { return this.InstantiatedAt(this.ParametersOpening(brace - 1)?); }
+        this.InstantiatedAt(brace)
+    }
+
+    fn UsedNames(&this, opening: usize) -> Set<String> {
+        let mut result = Set<String>();
+        let mut depth: usize = 0;
+
+        for i in (opening + 1)..this.tokens.Length() {
+            let _type = this.tokens[i]._type;
+
+            if this.IsClosing(_type) {
+                if depth == 0 { break; }
+                depth -= 1;
+            } else if this.IsOpening(_type) {
+                depth += 1;
+            } else if depth == 0 && i != this.count && _type == TokenType::Identifier && (i == opening + 1 || this.tokens[i - 1]._type == TokenType::Comma) {
+                result.Insert(this.tokens[i].Text());
+            }
+
+            if depth == 0 && (_type == TokenType::Semicolon || _type == TokenType::Greater) { break; }
+        }
+
+        result
+    }
+
+    fn AddConnections(&mut this, module: u32, opening: usize, kind: DeclarationKind) {
+        let used = this.UsedNames(opening);
+        let mut position: u32 = 0;
+
+        for child in this.index.Declared(module).children {
+            let declaration = this.index.Declared(*child);
+            if declaration.kind != kind || declaration.direction == PortDirection::Output || used.Contains(&declaration.name) || (declaration.conditional && !declaration.described) { continue; }
+            position += 1;
+            this.AddDeclaration(*child, if this.Defaults(declaration) { 9 } else { 1 }, Some(declaration.name + ": $0"));
+        }
+    }
+
+    fn InBlock(&this) -> bool {
+        let mut current = this.OpeningBefore(this.count);
+
+        while let Some(opening) = current {
+            if this.tokens[opening]._type == TokenType::LeftBrace && opening > 0 {
+                let mut header = opening - 1;
+
+                if this.tokens[header]._type == TokenType::RightParen {
+                    if let Some(parenthesis) = this.OpeningBefore(header) { if parenthesis > 0 { header = parenthesis - 1; } }
+                }
+
+                if this.tokens[header]._type == TokenType::Comb || this.tokens[header]._type == TokenType::Seq { return true; }
+            }
+
+            current = this.OpeningBefore(opening);
+        }
+
+        false
+    }
+
+    fn IsHeader(&this, opening: usize) -> bool {
+        let mut current = opening;
+
+        while current > 0 {
+            current -= 1;
+            let _type = this.tokens[current]._type;
+            if _type == TokenType::Module { return true; }
+            if _type != TokenType::Identifier && _type != TokenType::Comma && _type != TokenType::Less && _type != TokenType::Greater { return false; }
+        }
+
+        false
+    }
+
+    fn PlaceHere(&this) -> Place {
+        let previous = this.KindAt(1);
+        let opening = this.OpeningBefore(this.count);
+        let header = if let Some(position) = opening { this.tokens[position]._type == TokenType::LeftParen && this.IsHeader(position) } else { false };
+
+        if this.EndsDirective() {
+            if header { return Place::Nothing; }
+            if opening.IsNone() { return Place::Top; }
+            return if this.InBlock() { Place::Statement } else { Place::Item };
+        }
+
+        match previous {
+            TokenType::Const | TokenType::Type | TokenType::Enum | TokenType::Let | TokenType::Wire | TokenType::Module | TokenType::Extern | TokenType::For => return Place::Nothing,
+            TokenType::As => return Place::Type,
+            TokenType::Colon => {
+                if header { return Place::Direction; }
+                return if this.IsAnnotation() { Place::Type } else { Place::Value };
+            },
+            TokenType::Reg => return if header { Place::Type } else { Place::Nothing },
+            TokenType::In | TokenType::Out | TokenType::Inout => return if header { Place::Type } else { Place::Value },
+            TokenType::LeftBracket => {
+                let before = this.KindAt(2);
+                if before == TokenType::Colon || before == TokenType::In || before == TokenType::Out || before == TokenType::Reg { return Place::Type; }
+                return Place::Value;
+            },
+            TokenType::Identifier | TokenType::Integer | TokenType::RightParen | TokenType::RightBracket | TokenType::True | TokenType::False | TokenType::String => return Place::Nothing,
+            _ => {}
+        }
+
+        if header && (previous == TokenType::LeftParen || previous == TokenType::Comma || previous == TokenType::RightBrace) { return Place::Nothing; }
+        if previous == TokenType::Assign && this.KindAt(3) == TokenType::Type { return Place::Type; }
+        if let Some(opening) = opening { if (previous == TokenType::LeftBrace || previous == TokenType::Comma) && this.IsEnumeration(opening) { return Place::Nothing; } }
+        let start = previous == TokenType::EndOfFile || previous == TokenType::Semicolon || previous == TokenType::LeftBrace || previous == TokenType::RightBrace;
+        let Some(opening) = opening else { return if start { Place::Top } else { Place::Value }; };
+        if previous == TokenType::LeftBrace && this.IsConnectionBrace(opening) { return Place::Nothing; }
+        if previous == TokenType::LeftBrace && this.IsExpressionBrace(opening) { return Place::Value; }
+        if !start || this.tokens[opening]._type != TokenType::LeftBrace { return Place::Value; }
+        if this.InBlock() { Place::Statement } else { Place::Item }
+    }
+
+    fn IsAnnotation(&this) -> bool {
+        if this.count < 3 { return false; }
+        let keyword = this.tokens[this.count - 3]._type;
+        keyword == TokenType::Let || keyword == TokenType::Wire || keyword == TokenType::Reg || keyword == TokenType::Const || keyword == TokenType::Enum
+    }
+
+    fn IsEnumeration(&this, opening: usize) -> bool {
+        if this.tokens[opening]._type != TokenType::LeftBrace { return false; }
+        let mut current = opening;
+
+        while current > 0 {
+            current -= 1;
+            let _type = this.tokens[current]._type;
+            if _type == TokenType::Enum { return true; }
+            if _type == TokenType::Semicolon || _type == TokenType::Assign || _type == TokenType::RightParen || _type == TokenType::LeftBrace || _type == TokenType::RightBrace { return false; }
+        }
+
+        false
+    }
+
+    fn IsExpressionBrace(&this, opening: usize) -> bool {
+        if opening == 0 { return false; }
+        if this.tokens[opening - 1]._type == TokenType::Else { return this.ContinuesExpression(opening - 1); }
+        let mut current = opening;
+
+        while current > 0 {
+            current -= 1;
+            let _type = this.tokens[current]._type;
+
+            if this.IsClosing(_type) {
+                let Some(skipped) = this.OpeningBefore(current) else { return false; };
+                current = skipped;
+                continue;
+            }
+
+            if _type == TokenType::Semicolon || _type == TokenType::Comma || _type == TokenType::Assign || _type == TokenType::FatArrow || this.IsOpening(_type) { return false; }
+            if _type != TokenType::If { continue; }
+            if current == 0 { return false; }
+
+            return match this.tokens[current - 1]._type {
+                TokenType::Else => this.ContinuesExpression(current - 1),
+                TokenType::LeftBrace => this.IsExpressionBrace(current - 1),
+                TokenType::Semicolon | TokenType::RightBrace | TokenType::RightBracket | TokenType::FatArrow => false,
+                _ => true
+            };
+        }
+
+        false
+    }
+
+    fn ContinuesExpression(&this, position: usize) -> bool {
+        if position == 0 || this.tokens[position - 1]._type != TokenType::RightBrace { return false; }
+        let Some(opening) = this.OpeningBefore(position - 1) else { return false; };
+        this.IsExpressionBrace(opening)
+    }
+
+    fn IsConnectionBrace(&this, opening: usize) -> bool {
+        let mut name = opening;
+
+        if name > 0 && this.tokens[name - 1]._type == TokenType::Greater {
+            let Some(less) = this.ParametersOpening(name - 1) else { return false; };
+            name = less;
+        }
+
+        name > 1 && this.tokens[name - 1]._type == TokenType::Identifier && this.tokens[name - 2]._type == TokenType::Assign
+    }
+
+    fn EndsDirective(&this) -> bool {
+        if this.KindAt(1) != TokenType::RightBracket { return false; }
+        let Some(opening) = this.OpeningBefore(this.count - 1) else { return false; };
+        this.tokens[opening]._type == TokenType::PreprocessorStart
+    }
+
+    pub fn Complete(&mut this) {
+        if this.IsQuiet() { return; }
+
+        match this.KindAt(1) {
+            TokenType::Dot => {
+                this.AddOutputs();
+                return;
+            },
+            TokenType::DoubleColon => {
+                this.AddVariants();
+                return;
+            },
+            TokenType::PreprocessorStart => {
+                this.AddWords("include if", KIND_KEYWORD, 1);
+                return;
+            },
+            _ => {}
+        }
+
+        let naming = this.KindAt(1) == TokenType::LeftBrace || this.KindAt(1) == TokenType::Comma;
+
+        if naming {
+            if let Some(opening) = this.OpeningBefore(this.count) {
+                if this.tokens[opening]._type == TokenType::LeftBrace {
+                    if let Some(module) = this.InstantiatedBy(opening) {
+                        this.AddConnections(module, opening, DeclarationKind::Port);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if naming || this.KindAt(1) == TokenType::Less {
+            if let Some(opening) = this.ParametersOpening(this.count) {
+                if let Some(module) = this.InstantiatedAt(opening) {
+                    this.AddConnections(module, opening, DeclarationKind::Parameter);
+                    return;
+                }
+            }
+        }
+
+        match this.PlaceHere() {
+            Place::Top => this.AddWords("module extern enum type const", KIND_KEYWORD, 1),
+            Place::Item => {
+                this.AddWords("let wire reg const seq comb for if enum type", KIND_KEYWORD, 3);
+                this.AddVisible(false);
+            },
+            Place::Statement => {
+                this.AddVisible(false);
+                this.AddWords("if else for match", KIND_KEYWORD, 3);
+            },
+            Place::Value => {
+                this.AddValues();
+                if this.KindAt(1) == TokenType::Assign && this.KindAt(3) == TokenType::Let { this.AddModules(); }
+            },
+            Place::Type => {
+                this.AddWords(BUILTIN_TYPES, KIND_TYPE, 1);
+                this.AddVisible(true);
+                if this.KindAt(1) == TokenType::Out { this.AddWords("reg", KIND_KEYWORD, 0); }
+            },
+            Place::Direction => this.AddWords("in out inout", KIND_KEYWORD, 1),
+            Place::Nothing => {
+                if this.EndsDirective() { return; }
+                let previous = this.KindAt(1);
+                if previous == TokenType::Extern { this.AddWords("module", KIND_KEYWORD, 1); }
+                if previous == TokenType::Identifier || previous == TokenType::Integer || previous == TokenType::RightParen || previous == TokenType::RightBracket { this.AddWords("as", KIND_KEYWORD, 1); }
+            }
+        }
+    }
+
+    pub fn Items(&this) -> Json {
+        Json::Array(this.items.Copy())
+    }
+}
+
+pub fn Complete(view: &View, parameters: &Json) -> Json {
+    let Some(position) = parameters.Get("position") else { return Json::Array(Vector<Json>()); };
+    let mut completer = Completer(view, view.Offset(position));
+    completer.Complete();
+    completer.Items()
+}

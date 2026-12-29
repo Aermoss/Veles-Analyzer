@@ -19,9 +19,17 @@
     "scripts": {
         "compile": "tsc -p ./",
         "watch": "tsc --watch -p ./",
-        "vscode:prepublish": "npm run compile"
+        "build-server": "node scripts/build-server.js",
+        "test": "node --test \"test/*.test.js\"",
+        "test-editor": "node test/editor/run.js",
+        "vscode:prepublish": "npm run compile && npm run build-server"
     },
     "contributes": {
+        "configurationDefaults": {
+            "[veles]": {
+                "editor.semanticHighlighting.enabled": true
+            }
+        },
         "configuration": {
             "title": "Veles",
             "properties": {
@@ -30,6 +38,11 @@
                     "default": "",
                     "scope": "resource",
                     "description": "Path to the velesc compiler executable. If empty, velesc is searched on the system PATH, in bin/ of the workspace folder and in ../Veles/bin/ next to it."
+                },
+                "veles.serverPath": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Path to the veles-analyzer executable, which reports errors while typing. If empty, the one that comes with the extension is used. Without it, files are checked with velesc."
                 },
                 "veles.includePaths": {
                     "type": "array",
@@ -96,6 +109,7 @@
         "onLanguage:veles"
     ],
     "devDependencies": {
+        "@vscode/test-electron": "^4.0.0",
         "@types/node": "^26.6.5",
         "@types/vscode": "^1.103.0",
         "typescript": "^7.0.2"

@@ -1,0 +1,22 @@
+#[include "lib/Counter.vel"]
+
+const LIMIT = 9;
+
+module Top(clk: in clock, rst: in reset, enable: in bool, total: out u8, busy: out bool) {
+    reg phase: Phase = Phase::Idle;
+    let counter = Counter { enable, limit: LIMIT };
+    let doubled = counter.value + counter.value;
+
+    for lane in 0..LANES {
+        let part = Counter { enable: enable, limit: 3 };
+    }
+
+    seq {
+        if counter.done {
+            phase <- Phase::Run;
+        }
+    }
+
+    total = doubled + part[1].value;
+    busy = phase == Phase::Run;
+}
