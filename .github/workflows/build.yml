@@ -1,0 +1,93 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VSCE: "@vscode/vsce@4.1.1"
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source.
+        uses: actions/checkout@v7
+
+      - name: Check version.
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(node -p "require('./package.json').version")
+
+          if [[ $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match the version $version in package.json."
+            exit 1
+          fi
+
+      - name: Install Node.js.
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install dependencies.
+        run: npm install
+
+      - name: Package extension.
+        run: npx --yes "$VSCE" package
+
+      - name: Upload package.
+        uses: actions/upload-artifact@v7
+        with:
+          name: veles-analyzer
+          path: "*.vsix"
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download package.
+        uses: actions/download-artifact@v8
+        with:
+          name: veles-analyzer
+          path: packages
+
+      - name: Create release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" packages/*.vsix --verify-tag --title "Veles Analyzer ${GITHUB_REF_NAME#v}" --generate-notes
+
+  publish:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Install Node.js.
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Download package.
+        uses: actions/download-artifact@v8
+        with:
+          name: veles-analyzer
+          path: packages
+
+      - name: Publish to Visual Studio Marketplace.
+        run: npx --yes "$VSCE" publish --oidc --skip-duplicate --packagePath packages/*.vsix
